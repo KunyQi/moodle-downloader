@@ -1,0 +1,96 @@
+Screen { background: #0e1116; color: #dce0e6; }
+#topbar { dock: top; height: 2; padding: 0 2; background: #141820; border-bottom: solid #292f39; }
+#wordmark { width: 1fr; height: 1; }
+#top-context { width: auto; height: 1; margin-right: 2; color: #727d8d; }
+#session-state { width: auto; height: 1; color: #c5ae78; }
+
+#workspace { height: auto; padding: 1 2 0 2; }
+#welcome-panel { height: auto; padding: 1 2; border: round #2d3440; background: #11151c; }
+#splash { height: 7; margin-bottom: 1; align: left top; }
+#crest { width: 10; height: 7; margin-right: 3; }
+#hero { width: 1fr; height: 7; }
+#startup-actions { height: 4; }
+#startup-folder-title { height: 1; color: #8c97a6; }
+#startup-buttons { height: 3; }
+#startup-folder-path { width: 1fr; height: 3; padding: 1 1; background: #191e26; color: #dce0e6; text-overflow: ellipsis; }
+#startup-buttons Button { width: auto; min-width: 0; height: 3; padding: 0 1; margin-left: 1; border: round #3c4451; background: #11151c; color: #bdc6d3; text-style: none; }
+#startup-buttons Button:hover { background: #20252f; }
+#startup-buttons Button:focus { border: double #c9af72; }
+#startup-buttons #start-session { background: #c9af72; color: #11151c; border: round #c9af72; padding: 0 2; }
+#startup-buttons #start-session:hover { background: #dfc58d; }
+#startup-buttons #start-session:focus { border: double #f3e5c3; }
+
+#settings-summary { display: none; height: 2; color: #7f8a99; margin-bottom: 1; text-overflow: ellipsis; }
+#file-heading { display: none; height: 1; margin-bottom: 1; }
+#course-context { display: none; width: 1fr; height: 1; color: #d8dce5; text-style: bold; text-overflow: ellipsis; }
+#list-title { width: auto; height: 1; color: #c9af72; padding-left: 2; }
+.started #file-heading { display: block; }
+#courses { height: auto; max-height: 12; background: #11151c; scrollbar-background: #11151c; scrollbar-color: #3b424d; margin-bottom: 1; }
+#courses > .datatable--header { background: #1a2029; color: #929daf; text-style: none; }
+#courses > .datatable--cursor { background: #342f23; color: #f0e5cb; text-style: none; }
+#courses:focus > .datatable--cursor { background: #413928; color: #fff0cd; }
+#courses > .datatable--hover { background: #22272f; }
+#activity { height: 1fr; min-height: 1; background: #0e1116; scrollbar-background: #0e1116; scrollbar-color: #343c49; padding: 0; }
+#taskbar { height: 3; padding-top: 1; }
+#progress-label { height: 1; color: #b7c0ce; }
+#progress { height: 1; }
+#progress Bar { width: 1fr; }
+#progress Bar > .bar--bar { color: #2b323c; background: #0e1116; }
+#progress Bar > .bar--complete { color: #c9af72; }
+#progress Bar > .bar--indeterminate { color: #c9af72; }
+
+#bottom { height: 3; padding: 0 2; }
+#composer { height: 1; padding: 0 1; background: #0e1116; }
+#input-context { display: none; height: 1; color: #e1d3b4; text-overflow: ellipsis; }
+#input-row { height: 1; }
+#input-mark { width: 2; height: 1; color: #c9af72; }
+#command { width: 1fr; height: 1; padding: 0; border: none; background: #0e1116; color: #e0e4ec; }
+#command:focus { border: none; background-tint: transparent; }
+#command > .input--placeholder { color: #657184; }
+#command > .input--cursor { color: #0e1116; background: #d7c18f; }
+Input > .input--selection { color: #f4ead3; background: #4b412d; }
+#key-hint { height: 1; margin-top: 1; color: #586475; }
+
+.started #welcome-panel { display: none; }
+.started #workspace { height: 1fr; padding: 1 2; }
+.started #bottom { dock: bottom; height: 5; }
+.started #composer { height: 3; border-top: solid #3b3b32; background: #141820; }
+.started #input-context { display: block; }
+.started #command { background: #141820; }
+.has-preview #activity { max-height: 5; }
+
+.compact #topbar { padding: 0 1; }
+.compact #top-context { display: none; }
+.compact #workspace { padding: 1 1 0 1; }
+.compact #welcome-panel { padding: 1 1; }
+.compact #crest { display: none; }
+.compact #hero { height: 7; }
+.compact #bottom { padding: 0 1; }
+.compact #startup-buttons Button { padding: 0; }
+.compact #startup-buttons #start-session { padding: 0 1; }
+.short #splash { display: none; }
+.short #workspace { padding: 0 2; }
+.compact.short #workspace { padding: 0 1; }
+.short #welcome-panel { padding: 0 1; }
+.short #settings-summary { height: 1; margin-bottom: 0; }
+.short #file-heading { margin-bottom: 0; }
+.short #courses { max-height: 7; margin-bottom: 0; }
+.short #bottom { height: 3; }
+.short.started #bottom { height: 4; }
+.short.started #composer { height: 3; }
+.short #key-hint { margin-top: 0; }
+
+DownloadFolderScreen { align: center middle; background: #080a0e 75%; }
+#folder-dialog { width: 80%; max-width: 72; height: 11; max-height: 100%; padding: 0 1; background: #141820; border: round #82724c; }
+#folder-title { height: 1; color: #e0e4ec; text-style: bold; text-overflow: ellipsis; }
+#folder-path { height: 3; padding: 0 1; background: #0e1116; border: round #414957; }
+#folder-path:focus { border: round #c9af72; background-tint: transparent; }
+#folder-path > .input--cursor { color: #11151c; background: #d7c18f; }
+#folder-error { height: 2; color: #d28e8e; }
+#folder-actions { height: 3; }
+#folder-actions Button { height: 3; min-width: 0; width: 1fr; padding: 0; background: #141820; border: round #414957; color: #c5cbd7; text-style: none; }
+#folder-actions Button:hover { background: #20252f; }
+#folder-actions Button:focus { border: double #c9af72; }
+#folder-actions #folder-use { margin-left: 1; background: #c9af72; color: #11151c; border: round #c9af72; }
+#folder-actions #folder-use:hover { background: #dfc58d; }
+#folder-actions #folder-use:focus { border: double #f3e5c3; }

@@ -1,4 +1,4 @@
-﻿"""
+"""
 downloader — 配置管理
 
 ⚠️ 免责声明: 本工具仅供学生下载本人已注册课程的课件。
@@ -8,12 +8,25 @@ from __future__ import annotations
 
 import os
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 # 默认配置文件路径（项目根目录）
 CONFIG_FILE = Path(__file__).resolve().parent.parent / "config.toml"
+
+
+_SECTIONS: dict[str, tuple[str, ...]] = {
+    "course": ("course_id", "course_name"),
+    "paths": ("save_dir", "cookie_file"),
+    "network": ("user_agent", "request_timeout", "download_chunk_size"),
+    "download": ("max_workers",),
+    "auth": ("login_timeout", "login_check_interval"),
+    "filters": ("file_keywords", "file_extensions"),
+    "ui": ("theme", "language"),
+    "browser": ("browser",),
+}
 
 
 @dataclass
@@ -65,29 +78,55 @@ class AppConfig:
         except Exception:
             return cfg
 
-        # 映射 TOML 字段到 dataclass 字段
-        section_map = {
-            "course": ["course_id", "course_name"],
-            "paths": ["save_dir", "cookie_file"],
-            "network": ["user_agent", "request_timeout", "download_chunk_size"],
-            "download": ["max_workers"],
-            "auth": ["login_timeout", "login_check_interval"],
-            "filters": ["file_keywords", "file_extensions"],
-            "ui": ["theme", "language"],
-            "browser": ["browser"],
-        }
-
-        for section, fields in section_map.items():
-            if section in data:
-                for key in fields:
-                    if key in data[section]:
-                        setattr(cfg, key, data[section][key])
+        for section, names in _SECTIONS.items():
+            values = data.get(section)
+            if not isinstance(values, dict):
+                continue
+            for name in names:
+                if name not in values:
+                    continue
+                value, default = values[name], getattr(cfg, name)
+                if isinstance(default, list):
+                    valid = isinstance(value, list) and all(isinstance(item, str) for item in value)
+                elif isinstance(default, float):
+                    valid = type(value) in (int, float) and 0 < value < float("inf")
+                else:
+                    valid = type(value) is type(default)
+                if not valid:
+                    continue
+                if name == "max_workers" and not 1 <= value <= 64:
+                    continue
+                if name in ("request_timeout", "download_chunk_size", "login_timeout") and value <= 0:
+                    continue
+                if name == "browser" and value not in ("", "edge", "chrome", "firefox"):
+                    continue
+                setattr(cfg, name, value)
 
         return cfg
 
     def ensure_dirs(self) -> None:
         """确保保存目录存在"""
         os.makedirs(self.save_dir, exist_ok=True)
+
+    def save(self, path: Path) -> None:
+        """原子保存配置；保留已有 TOML 的注释和未知字段。"""
+        import tomlkit
+
+        if not 1 <= int(self.max_workers) <= 64:
+            raise ValueError("max_workers must be between 1 and 64")
+        if self.browser not in ("", "chrome", "edge", "firefox"):
+            raise ValueError("Unsupported browser")
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        document = tomlkit.parse(path.read_text(encoding="utf-8")) if path.exists() else tomlkit.document()
+        for section, names in _SECTIONS.items():
+            if not isinstance(document.get(section), Mapping):
+                document[section] = tomlkit.table()
+            for name in names:
+                document[section][name] = getattr(self, name)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(tomlkit.dumps(document), encoding="utf-8")
+        os.replace(temporary, path)
 
 
 # 全局单例

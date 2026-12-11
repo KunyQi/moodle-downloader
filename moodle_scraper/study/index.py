@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -198,6 +199,7 @@ def build_index(
     *,
     extract_text: bool = True,
     text_chars: int = 2000,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> CourseIndex:
     """
     扫描 root 下的课件，构建索引
@@ -209,8 +211,11 @@ def build_index(
     :param root: 课件根目录
     :param extract_text: 是否尝试抽取文本预览
     :param text_chars: 每个文件最多抽取多少字符
+    :param check_cancelled: 可选协作取消检查，抛 KeyboardInterrupt 可立即停止遍历
     :returns: CourseIndex（root 不存在时 courses 为空）
     """
+    check = check_cancelled or (lambda: None)
+    check()
     root_path = Path(root).expanduser()
     try:
         root_path = root_path.resolve()
@@ -225,12 +230,14 @@ def build_index(
         entries = sorted(root_path.iterdir(), key=lambda p: p.name.lower())
     except OSError:
         return index
+    check()
 
     # 根目录里的散装文件 → 归到以根目录名命名的"课程"
     loose_course = root_path.name or str(root_path)
     loose: list[Material] = []
 
     for entry in entries:
+        check()
         try:
             if entry.is_dir():
                 if entry.name.startswith("."):
@@ -238,6 +245,7 @@ def build_index(
                 materials = _scan_course_dir(
                     entry, entry.name,
                     extract_text=extract_text, text_chars=text_chars,
+                    check_cancelled=check,
                 )
                 if materials:
                     index.courses[entry.name] = materials
@@ -250,11 +258,14 @@ def build_index(
                     loose.append(material)
         except OSError:
             continue  # 单个条目出错不影响整体
+        finally:
+            check()
 
     if loose:
         loose.sort(key=lambda m: m.rel_path.lower())
         index.courses.setdefault(loose_course, []).extend(loose)
 
+    check()
     return index
 
 
@@ -417,26 +428,34 @@ def _scan_course_dir(
     *,
     extract_text: bool,
     text_chars: int,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> list[Material]:
     """递归扫描一门课程目录，返回材料列表"""
+    check = check_cancelled or (lambda: None)
+    check()
     materials: list[Material] = []
 
     for dirpath, dirnames, filenames in os.walk(str(course_dir)):
+        check()
         # 就地过滤掉隐藏目录，os.walk 就不会再往里走
         dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
         current = Path(dirpath)
 
         for filename in sorted(filenames):
+            check()
             if not _is_indexable(filename):
                 continue
             material = _make_material(
                 current / filename, course_dir, course_name,
                 extract_text=extract_text, text_chars=text_chars,
             )
+            check()
             if material is not None:
                 materials.append(material)
+        check()
 
     materials.sort(key=lambda m: m.rel_path.lower())
+    check()
     return materials
 
 

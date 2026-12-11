@@ -3,7 +3,9 @@
 """
 from __future__ import annotations
 
-from moodle_scraper.utils import extract_extension, sanitize_filename, is_login_page
+import pytest
+
+from moodle_scraper.utils import extract_extension, sanitize_filename, is_login_page, is_moodle_dashboard
 
 
 class TestSanitizeFilename:
@@ -38,8 +40,8 @@ class TestIsLoginPage:
     def test_login_in_url(self):
         assert is_login_page("https://moodle.au/login/index.php", "some text")
 
-    def test_login_in_text(self):
-        assert is_login_page("https://moodle.au/course/view.php", "Log in to Moodle")
+    def test_login_form_at_same_url(self):
+        assert is_login_page("https://moodle.au/course/view.php", '<form id="login"><input name="logintoken"></form>')
 
     def test_normal_page(self):
         assert not is_login_page("https://moodle.au/course/view.php", "Course content here")
@@ -62,3 +64,35 @@ class TestExtractExtension:
 
     def test_uppercase_extension(self):
         assert extract_extension("https://moodle.au/file.PDF") == ".pdf"
+
+
+
+@pytest.mark.parametrize("url,html", [
+    ("https://moodle.telt.unsw.edu.au/course/view.php?id=1", "Log in to MATLAB before the lab"),
+    ("https://moodle.telt.unsw.edu.au/course/view.php?next=/login/", '<a href="/login/index.php">Log in</a>'),
+    ("https://moodle.telt.unsw.edu.au/pluginfile.php/login-instructions.pdf", ""),
+    ("https://moodle.telt.unsw.edu.au/course/view.php?id=1", '<title>Login security</title><p>Log in</p>'),
+    ("https://moodle.telt.unsw.edu.au/course/view.php?id=1", '<pre>&lt;input type="password"&gt;</pre>'),
+    ("https://moodle.telt.unsw.edu.au/course/view.php?id=1", '<script>const example = \'<input type="password">\';</script>'),
+    ("https://moodle.telt.unsw.edu.au/course/view.php?id=1", '<!-- <form id="login"></form> --><p>Lesson</p>'),
+])
+def test_course_content_is_not_a_sign_in_page(url: str, html: str) -> None:
+    assert not is_login_page(url, html)
+
+
+@pytest.mark.parametrize("url,html", [
+    ("https://moodle.telt.unsw.edu.au/login/index.php", ""),
+    ("https://moodle.telt.unsw.edu.au/login", ""),
+    ("https://moodle.telt.unsw.edu.au/auth/saml2/login.php", ""),
+    ("https://unsw.okta.com/app/UserHome", ""),
+    ("https://moodle.telt.unsw.edu.au/course/view.php", '<FORM class="box loginform"><input name="username"></FORM>'),
+    ("https://moodle.telt.unsw.edu.au/my/", '<input TYPE=password name="password">'),
+    ("https://moodle.telt.unsw.edu.au/my/", '<input name="logintoken" type="hidden">'),
+    ("https://moodle.telt.unsw.edu.au/my/", '<div id="okta-sign-in"></div>'),
+])
+def test_structured_login_evidence_is_detected(url: str, html: str) -> None:
+    assert is_login_page(url, html)
+
+
+def test_dashboard_with_sign_in_instructions_remains_authenticated() -> None:
+    assert is_moodle_dashboard("https://moodle.telt.unsw.edu.au/my/", '<a href="/course/view.php?id=1">Log in to MATLAB</a>')

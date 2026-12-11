@@ -61,7 +61,7 @@ THEME = TerminalTheme(
 # 优先等宽 + 中文全角对齐的字体栈（浏览器按可用性回退）
 FONT_STACK = (
     "'Sarasa Mono SC','Maple Mono NF CN','Cascadia Mono',"
-    "'Microsoft YaHei Mono','NSimSun',Consolas,monospace"
+    "Consolas,'Microsoft YaHei',monospace"
 )
 
 
@@ -85,7 +85,7 @@ def _terminal_html(lang: str) -> str:
     console.print()
 
     progress = ui.create_progress()
-    tid = progress.add_task(f"📥 {t('flow.downloading')}", total=len(DEMO_FILES))
+    tid = progress.add_task(t("flow.downloading"), total=len(DEMO_FILES))
     progress.update(tid, completed=len(DEMO_FILES))
     console.print(progress.get_renderable())
 
@@ -96,7 +96,7 @@ def _terminal_html(lang: str) -> str:
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
  body{{margin:0;background:#0d1117;}}
  #wrap{{display:inline-block;padding:26px 30px;background:#0d1117;border-radius:12px;}}
- pre,pre span{{font-family:{FONT_STACK} !important;font-size:15px;line-height:1.4;margin:0;}}
+ pre,pre span{{font-family:{FONT_STACK} !important;font-size:15px;line-height:1.1;margin:0;}}
 </style></head><body><div id="wrap">{body}</div></body></html>"""
 
 

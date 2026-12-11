@@ -1,786 +1,490 @@
-"""
-mcp_server — 把本地课件索引暴露成 MCP 服务（stdio + JSON-RPC 2.0）
+"""Local material access over MCP stdio; study decisions belong to the Agent.
 
-任何 MCP 客户端（Claude Code / Claude Desktop / 支持 MCP 连接器的 ChatGPT）
-都可以用 `python -m moodle_scraper.mcp_server` 拉起本服务，再通过 5 个工具
-查询已经下载到本地的课件：列课程、搜材料、取正文、看总览、排复习计划。
-
-协议只用标准库实现（stdin 一行一个 JSON 对象，stdout 同样一行一个），
-不引入任何新依赖。本模块不 print、不 input：
-  · handle_request() 是纯函数，只做协议 → 结果的映射，便于直接单测；
-  · 所有 I/O 都集中在 serve() 里，且 stdin/stdout 可注入。
-
-工具返回的文本是给 MCP 客户端里的模型读的（机器消费面），
-不是终端 UI，因此不走 i18n 目录，统一用英文字段名。
-
-⚠️ 免责声明: 本工具仅供学生处理本人已注册课程的课件。
-Disclaimer: For students to process their own course materials only.
+Supports initialize-based MCP revisions through 2025-11-25. Tool outputs use
+stable machine fields and original document text, independently of GUI language.
 """
 from __future__ import annotations
 
+import argparse
 import copy
-import json
-import sys
 from collections import Counter
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
-from pathlib import Path
+import io
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import sys
 from typing import Any, Callable, TextIO
 
 from . import __version__
+from .library import (
+    LibraryError, LibraryIndex, LibraryService, material_metadata, relative_material_path,
+    safe_material_path, scan_library, stable_material_id,
+)
+from .material_text import MAX_FILE_BYTES as MAX_MATERIAL_BYTES, MAX_TEXT_CHARS as MAX_READ_CHARS, read_material_text
 from .study.index import (
-    INDEX_FILENAME,
-    CourseIndex,
-    Material,
-    build_index,
-    extract_pdf_text,
-    load_index,
-)
-from .study.planner import (
-    MAX_DAYS,
-    MIN_DAYS,
-    build_plan,
-    revision_sort_key,
+    INDEX_FILENAME, CourseIndex, Material, load_index,
 )
 
 
-# ─── 协议常量 ───────────────────────────────────────────────
-
-JSONRPC_VERSION: str = "2.0"
-
-# MCP 协议版本（与 Claude Desktop / Claude Code 当前使用的一致）
-PROTOCOL_VERSION: str = "2024-11-05"
-
-# 在 MCP 客户端里显示的服务名
-SERVER_NAME: str = "moodle-downloader"
-
-# JSON-RPC 2.0 标准错误码
-PARSE_ERROR: int = -32700
-INVALID_REQUEST: int = -32600
-METHOD_NOT_FOUND: int = -32601
-INVALID_PARAMS: int = -32602
-INTERNAL_ERROR: int = -32603
-
-# 复习计划允许的天数区间
-MIN_PLAN_DAYS: int = MIN_DAYS
-MAX_PLAN_DAYS: int = MAX_DAYS
-
-# search_materials 的默认 / 最大返回条数
-DEFAULT_SEARCH_LIMIT: int = 20
-MAX_SEARCH_LIMIT: int = 200
-
-# get_material_text 回落到磁盘抽取时最多读多少字符
-MATERIAL_TEXT_CHARS: int = 6000
-
-# 复习顺序与排期统一由 study/planner.py 定义（KIND_ORDER / build_plan），
-# 本模块只负责把结果渲染成 MCP 文本，不再自带一套实现。
-
-
-__all__ = [
-    "INTERNAL_ERROR",
-    "INVALID_PARAMS",
-    "INVALID_REQUEST",
-    "METHOD_NOT_FOUND",
-    "PARSE_ERROR",
-    "PROTOCOL_VERSION",
-    "SERVER_NAME",
-    "TOOLS",
-    "McpError",
-    "empty_index",
-    "handle_request",
-    "load_server_index",
-    "serve",
-]
+JSONRPC_VERSION = "2.0"
+PROTOCOL_VERSION = "2025-11-25"
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+SERVER_NAME = "moodle-downloader"
+PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
+DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT = 20, 200
+MATERIAL_TEXT_CHARS, MAX_TEXT_LENGTH, MAX_TEXT_OFFSET = 6000, 16000, MAX_READ_CHARS
+MAX_REQUEST_CHARS = 1_048_576
 
 
 class McpError(Exception):
-    """MCP 处理过程中的可预期错误，携带 JSON-RPC 错误码"""
-
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
-        self.code = code
-        self.message = message
+        self.code, self.message = code, message
 
 
-# ─── 工具定义 ───────────────────────────────────────────────
+def _schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    return {"type": "object", "properties": properties, "required": required or [], "additionalProperties": False}
 
+
+_COURSE = {"type": "string", "description": "Course name from list_courses."}
+_OFFSET = {"type": "integer", "minimum": 0, "maximum": MAX_TEXT_OFFSET}
+_LIMIT = {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_LIMIT, "default": DEFAULT_SEARCH_LIMIT}
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
 TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "list_courses",
-        "description": (
-            "List every course found in the local Moodle material index, "
-            "with material counts and a breakdown by material kind."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-        },
-    },
-    {
-        "name": "search_materials",
-        "description": (
-            "Search downloaded course materials by keyword. Matches file names, "
-            "course names and extracted document text."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Keyword to search for, e.g. 'quantum' or 'week 3'.",
-                },
-                "course": {
-                    "type": "string",
-                    "description": "Optional course name to restrict the search to.",
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": f"Maximum results to return (default {DEFAULT_SEARCH_LIMIT}).",
-                    "minimum": 1,
-                    "maximum": MAX_SEARCH_LIMIT,
-                },
-            },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "get_material_text",
-        "description": (
-            "Return the extracted text of one material. Accepts the absolute path, "
-            "the course-relative path or the file name as shown by the other tools."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "Absolute path, relative path or file name of the material.",
-                },
-            },
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "course_overview",
-        "description": (
-            "Summarise one course: material count, kind breakdown and every "
-            "material grouped by teaching week."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "course": {
-                    "type": "string",
-                    "description": "Course name as reported by list_courses.",
-                },
-            },
-            "required": ["course"],
-        },
-    },
-    {
-        "name": "revision_plan",
-        "description": (
-            "Spread a course's materials over N days of revision, ordered by "
-            "teaching week and material kind."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "course": {
-                    "type": "string",
-                    "description": "Course name as reported by list_courses.",
-                },
-                "days": {
-                    "type": "integer",
-                    "description": "Number of revision days (default 7).",
-                    "minimum": MIN_PLAN_DAYS,
-                    "maximum": MAX_PLAN_DAYS,
-                },
-            },
-            "required": ["course"],
-        },
-    },
+    {"name": "list_courses", "description": "List local courses, material counts and index metadata. Planning is performed by your Agent.",
+     "inputSchema": _schema({}), "annotations": _READ_ONLY.copy()},
+    {"name": "search_materials", "description": "Search names, course names and indexed text previews; return paged metadata and stable material IDs.",
+     "inputSchema": _schema({"query": {"type": "string", "minLength": 1, "maxLength": 1000}, "course": _COURSE,
+                              "limit": _LIMIT, "offset": _OFFSET}, ["query"]), "annotations": _READ_ONLY.copy()},
+    {"name": "get_material_text", "description": "Read bounded original text with page/slide source locators by stable material ID or an unambiguous indexed path. Unsupported or image-only files have explicit text states; arbitrary paths cannot be read.",
+     "inputSchema": {**_schema({"id": {"type": "string", "maxLength": 100},
+                                "path": {"type": "string", "maxLength": 4096}, "offset": _OFFSET,
+                                "length": {"type": "integer", "minimum": 1, "maximum": MAX_TEXT_LENGTH, "default": MATERIAL_TEXT_CHARS}}),
+                     "anyOf": [{"required": ["id"]}, {"required": ["path"]}]}, "annotations": _READ_ONLY.copy()},
+    {"name": "course_overview", "description": "Return a course's counts, inferred weeks and a bounded page of material metadata. Does not generate a revision plan.",
+     "inputSchema": _schema({"course": _COURSE, "offset": _OFFSET, "limit": _LIMIT}, ["course"]), "annotations": _READ_ONLY.copy()},
+    {"name": "index_status", "description": "Inspect the shared local library version. Set refresh=true to scan only declared material directories and atomically publish a complete index; original files are never modified.",
+     "inputSchema": _schema({"refresh": {"type": "boolean", "default": False}}), "annotations": _READ_ONLY.copy()},
 ]
 
 
-# ─── 协议入口 ───────────────────────────────────────────────
-
-def handle_request(request: dict, index: CourseIndex) -> dict | None:
-    """
-    处理单条 JSON-RPC 请求（纯函数，不做任何 I/O）
-
-    :param request: 已解析的 JSON-RPC 请求对象
-    :param index: 供工具查询的课件索引
-    :returns: 响应字典；通知（无 id / notifications/* 方法）返回 None
-    """
-    if not isinstance(request, dict):
-        return _error(None, INVALID_REQUEST, "Request must be a JSON object")
-
-    method = request.get("method")
-    req_id = request.get("id")
-    is_notification = "id" not in request or req_id is None
-
-    if not isinstance(method, str) or not method:
-        if is_notification:
-            return None
-        return _error(req_id, INVALID_REQUEST, "Missing or invalid 'method'")
-
-    # 通知不需要（也不允许）回包
-    if is_notification or method.startswith("notifications/"):
-        return None
-
-    params = request.get("params")
-    if params is None:
-        params = {}
-    if not isinstance(params, dict):
-        return _error(req_id, INVALID_PARAMS, "'params' must be an object")
-
-    try:
-        if method == "initialize":
-            result: dict[str, Any] = _initialize_result()
-        elif method == "ping":
-            result = {}
-        elif method == "tools/list":
-            result = {"tools": copy.deepcopy(TOOLS)}
-        elif method == "tools/call":
-            result = _call_tool(params, index)
-        else:
-            return _error(req_id, METHOD_NOT_FOUND, f"Unknown method: {method}")
-    except McpError as exc:
-        return _error(req_id, exc.code, exc.message)
-    except Exception as exc:  # 兜底：任何意外都变成 JSON-RPC 错误，不炸服务
-        return _error(req_id, INTERNAL_ERROR, f"Internal error: {exc}")
-
-    return {"jsonrpc": JSONRPC_VERSION, "id": req_id, "result": result}
-
-
-def serve(
-    index_path: str | Path | None = None,
-    root: str | Path | None = None,
-    stdin: TextIO | None = None,
-    stdout: TextIO | None = None,
-) -> None:
-    """
-    以 stdio 方式跑 MCP 服务：逐行读请求，逐行写响应
-
-    单行畸形输入会被跳过而不是终止循环；任何异常都不会逃出本函数。
-
-    :param index_path: 已有索引 JSON 的路径（优先使用）
-    :param root: 课件根目录；index_path 缺失或损坏时现场扫描
-    :param stdin: 输入流，默认 sys.stdin（测试可注入 StringIO）
-    :param stdout: 输出流，默认 sys.stdout（测试可注入 StringIO）
-    """
-    in_stream = stdin if stdin is not None else sys.stdin
-    out_stream = stdout if stdout is not None else sys.stdout
-
-    try:
-        index = load_server_index(index_path, root)
-    except Exception:
-        index = empty_index(root)
-
-    try:
-        for line in in_stream:
-            text = (line or "").strip()
-            if not text:
-                continue
-
-            try:
-                request = json.loads(text)
-            except (json.JSONDecodeError, ValueError):
-                continue  # 畸形行直接跳过
-            if not isinstance(request, dict):
-                continue  # 批量请求 / 非对象一律忽略
-
-            try:
-                response = handle_request(request, index)
-            except Exception as exc:  # handle_request 已兜底，这里再兜一层
-                response = _error(request.get("id"), INTERNAL_ERROR, f"Internal error: {exc}")
-
-            if response is not None:
-                _write_message(out_stream, response)
-    except (KeyboardInterrupt, EOFError):
-        return
-    except Exception:
-        return  # 读流本身坏了就安静退出，绝不向 stdout 吐非协议内容
-
-
-def load_server_index(
-    index_path: str | Path | None = None,
-    root: str | Path | None = None,
-) -> CourseIndex:
-    """
-    解析出一个可用索引：index_path → root → 当前目录
-
-    :param index_path: 索引 JSON 路径，读不出来时静默回落
-    :param root: 课件根目录，给定时现场 build_index()
-    :returns: CourseIndex（什么都找不到时是空索引）
-    """
-    if index_path:
-        loaded = load_index(index_path)
-        if loaded is not None:
-            return loaded
-
-    if root:
-        return build_index(root)
-
-    # 都没给：先看当前目录有没有现成索引，再退化成扫当前目录
-    cwd = Path.cwd()
-    loaded = load_index(cwd / INDEX_FILENAME)
-    if loaded is not None:
-        return loaded
-    return build_index(cwd)
-
-
-def empty_index(root: str | Path | None = None) -> CourseIndex:
-    """
-    构造一个空索引（索引不可用时的兜底）
-
-    :param root: 记录在索引里的根目录
-    :returns: courses 为空的 CourseIndex
-    """
-    return CourseIndex(
-        root=str(root) if root else str(Path.cwd()),
-        generated_at=datetime.now(timezone.utc).isoformat(),
-        courses={},
-    )
-
-
-# ─── 方法实现 ───────────────────────────────────────────────
-
-def _initialize_result() -> dict[str, Any]:
-    """initialize 的握手响应"""
-    return {
-        "protocolVersion": PROTOCOL_VERSION,
-        "capabilities": {"tools": {}},
-        "serverInfo": {"name": SERVER_NAME, "version": __version__},
-    }
-
-
-def _call_tool(params: dict, index: CourseIndex) -> dict[str, Any]:
-    """分发 tools/call；未知工具按 MCP 约定报 -32602"""
-    name = params.get("name")
-    if not isinstance(name, str) or not name:
-        raise McpError(INVALID_PARAMS, "Missing tool name")
-
-    arguments = params.get("arguments")
-    if arguments is None:
-        arguments = {}
-    if not isinstance(arguments, dict):
-        raise McpError(INVALID_PARAMS, "'arguments' must be an object")
-
-    handler = _TOOL_HANDLERS.get(name)
-    if handler is None:
-        raise McpError(INVALID_PARAMS, f"Unknown tool: {name}")
-    return handler(arguments, index)
-
-
-# ─── 工具实现 ───────────────────────────────────────────────
-
-def _tool_list_courses(arguments: dict, index: CourseIndex) -> dict[str, Any]:
-    """列出所有课程 + 材料数 + 类型分布"""
-    names = index.course_names()
-    if not names:
-        return _text_result(
-            "No courses indexed yet. Download materials first, or start the "
-            "server with a materials folder (--root)."
-        )
-
-    total = len(index.all_materials())
-    lines = [f"{len(names)} course(s), {total} material(s) — root: {index.root}", ""]
-
-    for name in names:
-        materials = index.courses.get(name, [])
-        parts = [f"- {name} — {len(materials)} material(s)"]
-        kinds = _kind_breakdown(materials)
-        if kinds:
-            parts.append(f"kinds: {kinds}")
-        weeks = _week_span(materials)
-        if weeks:
-            parts.append(f"weeks: {weeks}")
-        lines.append(" | ".join(parts))
-
-    return _text_result("\n".join(lines))
-
-
-def _tool_search_materials(arguments: dict, index: CourseIndex) -> dict[str, Any]:
-    """按关键词搜索材料"""
-    query = _str_arg(arguments, "query", required=True)
-    raw_course = _str_arg(arguments, "course")
-    limit = _int_arg(arguments, "limit", default=DEFAULT_SEARCH_LIMIT)
-    limit = max(1, min(limit, MAX_SEARCH_LIMIT))
-
-    course: str | None = None
-    if raw_course:
-        course = _resolve_course(index, raw_course)
-        if course is None:
-            return _unknown_course_result(index, raw_course)
-
-    results = index.search(query, course=course, limit=limit)
-    scope = f"course '{course}'" if course else "all courses"
-    if not results:
-        return _text_result(f"No material matched '{query}' in {scope}.")
-
-    lines = [f"{len(results)} result(s) for '{query}' in {scope}:", ""]
-    lines.extend(_material_lines(results, numbered=True, with_path=True))
-    return _text_result("\n".join(lines))
-
-
-def _tool_get_material_text(arguments: dict, index: CourseIndex) -> dict[str, Any]:
-    """返回某份材料的提取文本"""
-    path = _str_arg(arguments, "path", required=True)
-    material = _find_material(index, path)
-    if material is None:
-        return _text_result(
-            f"No indexed material matches '{path}'. "
-            "Use search_materials or course_overview to get a valid path.",
-            is_error=True,
-        )
-
-    header = (
-        f"{material.course} / {material.rel_path}\n"
-        f"kind: {material.kind} | week: {_week_label(material.week)} | "
-        f"size: {_format_size(material.size)}\n"
-        f"path: {material.path}"
-    )
-
-    text = material.text or extract_pdf_text(material.path, MATERIAL_TEXT_CHARS)
-    if not text.strip():
-        return _text_result(
-            f"{header}\n\n"
-            "No text available for this material. Text extraction only works for "
-            ".txt/.md/.csv files and for PDFs when 'pypdf' or 'pdfminer.six' is "
-            "installed; scanned or image-only PDFs yield nothing either."
-        )
-
-    return _text_result(f"{header}\n\n--- text ---\n{text}")
-
-
-def _tool_course_overview(arguments: dict, index: CourseIndex) -> dict[str, Any]:
-    """按周次 / 类型组织的课程总览"""
-    raw_course = _str_arg(arguments, "course", required=True)
-    course = _resolve_course(index, raw_course)
-    if course is None:
-        return _unknown_course_result(index, raw_course)
-
-    materials = index.courses.get(course, [])
-    if not materials:
-        return _text_result(f"Course '{course}' has no indexed materials.")
-
-    total_size = sum(m.size for m in materials)
-    lines = [
-        f"{course} — {len(materials)} material(s), {_format_size(total_size)}",
-        f"kinds: {_kind_breakdown(materials) or 'n/a'}",
-    ]
-    weeks = _week_span(materials)
-    if weeks:
-        lines.append(f"weeks: {weeks}")
-
-    for week, group in _group_by_week(materials):
-        lines.append("")
-        lines.append(f"## {_week_heading(week)} ({len(group)})")
-        lines.extend(_material_lines(group))
-
-    return _text_result("\n".join(lines))
-
-
-def _tool_revision_plan(arguments: dict, index: CourseIndex) -> dict[str, Any]:
-    """把课程材料摊到 N 天的复习计划里"""
-    raw_course = _str_arg(arguments, "course", required=True)
-    course = _resolve_course(index, raw_course)
-    if course is None:
-        return _unknown_course_result(index, raw_course)
-
-    days = _int_arg(arguments, "days", default=7)
-    if days < MIN_PLAN_DAYS or days > MAX_PLAN_DAYS:
-        raise McpError(
-            INVALID_PARAMS,
-            f"'days' must be between {MIN_PLAN_DAYS} and {MAX_PLAN_DAYS}",
-        )
-
-    materials = index.courses.get(course, [])
-    if not materials:
-        return _text_result(f"Course '{course}' has no indexed materials to plan.")
-
-    # 排期逻辑与复习笔记本共用 study/planner.build_plan，
-    # 保证同一门课经 MCP 与经笔记本得到完全一致的计划
-    plans = build_plan(index, course=course, days=days)
-    total = sum(len(plan.materials) for plan in plans)
-
-    lines = [
-        f"Revision plan — {course}: {total} material(s) over {days} day(s)",
-        "Spaced repetition: each day also revisits what you studied 1 / 3 / 7 days earlier.",
-    ]
-    for plan in plans:
-        lines.append("")
-        if not plan.materials and not plan.reviews:
-            lines.append(f"## Day {plan.day} — buffer / catch-up (no material assigned)")
-            continue
-
-        heading = f"## Day {plan.day} ({len(plan.materials)} new)"
-        weeks = _week_span(plan.materials) if plan.materials else ""
-        if weeks:
-            heading += f" — weeks {weeks}"
-        lines.append(heading)
-
-        if plan.materials:
-            lines.extend(_material_lines(plan.materials))
-        else:
-            lines.append("- (no new material — review only)")
-
-        if plan.reviews:
-            lines.append("")
-            lines.append(f"### Review ({len(plan.reviews)})")
-            lines.extend(_material_lines(plan.reviews))
-
-    return _text_result("\n".join(lines))
-
-
-_TOOL_HANDLERS: dict[str, Callable[[dict, CourseIndex], dict[str, Any]]] = {
-    "list_courses": _tool_list_courses,
-    "search_materials": _tool_search_materials,
-    "get_material_text": _tool_get_material_text,
-    "course_overview": _tool_course_overview,
-    "revision_plan": _tool_revision_plan,
-}
-
-
-# ─── 内部函数：响应构造 ─────────────────────────────────────
-
 def _error(req_id: Any, code: int, message: str) -> dict[str, Any]:
-    """构造 JSON-RPC 错误响应"""
-    return {
-        "jsonrpc": JSONRPC_VERSION,
-        "id": req_id,
-        "error": {"code": code, "message": message},
-    }
+    return {"jsonrpc": JSONRPC_VERSION, "id": req_id, "error": {"code": code, "message": message}}
 
 
-def _text_result(text: str, *, is_error: bool = False) -> dict[str, Any]:
-    """构造 MCP 工具结果（content 数组形式）"""
-    result: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
-    if is_error:
+def _result(data: dict[str, Any], text: str, *, error: bool = False) -> dict[str, Any]:
+    result: dict[str, Any] = {"content": [{"type": "text", "text": text}], "structuredContent": data}
+    if error:
         result["isError"] = True
     return result
 
 
-def _unknown_course_result(index: CourseIndex, requested: str) -> dict[str, Any]:
-    """课程名对不上时，回一个带可选课程清单的工具错误"""
-    names = index.course_names()
-    available = ", ".join(names) if names else "(none indexed)"
-    return _text_result(
-        f"Unknown course '{requested}'. Available courses: {available}",
-        is_error=True,
-    )
+def _tool_error(code: str, message: str) -> dict[str, Any]:
+    return _result({"error": code, "message": message}, message, error=True)
 
 
-def _write_message(stream: TextIO, message: dict[str, Any]) -> None:
-    """把一条响应写成单行 JSON
-
-    用 ensure_ascii=True：Windows 控制台编码未必是 UTF-8，
-    全 ASCII 转义可以保证中文课程名在任何终端下都不会写崩。
-    """
-    stream.write(json.dumps(message, ensure_ascii=True) + "\n")
-    flush = getattr(stream, "flush", None)
-    if callable(flush):
-        flush()
-
-
-# ─── 内部函数：参数解析 ─────────────────────────────────────
-
-def _str_arg(arguments: dict, key: str, *, required: bool = False) -> str:
-    """取字符串参数；required 时缺失/空串报 -32602"""
-    value = arguments.get(key)
-    if value is None:
-        if required:
-            raise McpError(INVALID_PARAMS, f"Missing required argument '{key}'")
-        return ""
-    if not isinstance(value, str):
-        raise McpError(INVALID_PARAMS, f"Argument '{key}' must be a string")
+def _str_arg(arguments: dict[str, Any], key: str, *, required: bool = False, maximum: int = 4096) -> str:
+    value = arguments.get(key, "")
+    if not isinstance(value, str) or len(value) > maximum:
+        raise McpError(INVALID_PARAMS, f"'{key}' must be a string of at most {maximum} characters")
     value = value.strip()
     if required and not value:
-        raise McpError(INVALID_PARAMS, f"Argument '{key}' must not be empty")
+        raise McpError(INVALID_PARAMS, f"'{key}' must not be empty")
     return value
 
 
-def _int_arg(arguments: dict, key: str, *, default: int) -> int:
-    """取整数参数；数字字符串也接受，其余报 -32602"""
-    value = arguments.get(key)
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        raise McpError(INVALID_PARAMS, f"Argument '{key}' must be an integer")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, str):
-        try:
-            return int(value.strip())
-        except ValueError:
-            raise McpError(INVALID_PARAMS, f"Argument '{key}' must be an integer") from None
-    raise McpError(INVALID_PARAMS, f"Argument '{key}' must be an integer")
+def _int_arg(arguments: dict[str, Any], key: str, *, default: int, minimum: int, maximum: int) -> int:
+    value = arguments.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise McpError(INVALID_PARAMS, f"'{key}' must be an integer between {minimum} and {maximum}")
+    return value
 
 
-# ─── 内部函数：索引查询 ─────────────────────────────────────
+def _root(index: CourseIndex) -> Path:
+    return Path(index.root).expanduser().resolve()
+
+
+def _safe_path(index: CourseIndex, material: Material) -> Path | None:
+    return safe_material_path(index, material)
+
+
+def _materials(index: CourseIndex) -> list[Material]:
+    result: list[Material] = []
+    seen: set[Path] = set()
+    for material in index.all_materials():
+        path = _safe_path(index, material)
+        if path is not None and path not in seen:
+            seen.add(path)
+            result.append(material)
+    return sorted(result, key=lambda item: (item.course.casefold(), item.rel_path.casefold(), item.path))
+
+
+def material_id(index: CourseIndex, material: Material) -> str:
+    try:
+        return stable_material_id(index, material)
+    except LibraryError:
+        raise McpError(INVALID_PARAMS, "Material is outside the declared library directories") from None
+
+
+def _metadata(index: CourseIndex, material: Material) -> dict[str, Any]:
+    return material_metadata(index, material)
+
 
 def _resolve_course(index: CourseIndex, requested: str) -> str | None:
-    """
-    宽松地把用户给的课程名对到索引里的真实课程名
+    names = sorted({material.course for material in _materials(index)}, key=str.casefold)
+    exact = [name for name in names if name.casefold() == requested.casefold()]
+    matches = exact or [name for name in names if requested.casefold() in name.casefold()]
+    return matches[0] if len(matches) == 1 else None
 
-    依次尝试：精确 → 忽略大小写 → 唯一子串匹配。
-    """
-    names = index.course_names()
-    if not names or not requested:
+
+def _find_material(index: CourseIndex, identifier: str, requested_path: str) -> tuple[Material | None, bool]:
+    items = _materials(index)
+    if identifier:
+        matches = [material for material in items if material_id(index, material) == identifier]
+    else:
+        path = requested_path.replace("\\", "/")
+        if ".." in path.split("/") or path.startswith("file:") or "://" in path:
+            return None, False
+        absolute = Path(requested_path).is_absolute() or bool(PureWindowsPath(requested_path).drive)
+        if absolute:
+            needle = os.path.normcase(os.path.normpath(requested_path))
+            matches = [material for material in items if needle in {
+                os.path.normcase(str(_safe_path(index, material))),
+                os.path.normcase(str(Path(material.path).absolute())),
+            }]
+        else:
+            needle = path.casefold()
+            matches = [material for material in items if needle in {
+                material.rel_path.replace("\\", "/").casefold(),
+                relative_material_path(index, material).casefold(),
+                _safe_path(index, material).name.casefold(), material.name.casefold(),
+            }]
+    return (matches[0] if len(matches) == 1 else None), len(matches) > 1
+
+
+def _summary(index: CourseIndex) -> dict[str, Any]:
+    materials = _materials(index)
+    metadata = [_metadata(index, material) for material in materials]
+    return {"root": str(_root(index)), "generated_at": index.generated_at,
+            "root_available": _root(index).is_dir(), "courses": len({item.course for item in materials}),
+            "materials": len(materials), "missing": sum(not item["available"] for item in metadata),
+            "changed_or_missing": sum(item["index_stale"] for item in metadata),
+            "search_scope": "names_and_indexed_text_previews", "text_length_max": MAX_TEXT_LENGTH,
+            "text_offset_max": MAX_TEXT_OFFSET, "text_file_bytes_max": MAX_MATERIAL_BYTES,
+            "refresh_available": True, "revision": getattr(index, "revision", ""),
+            "library": getattr(index, "manifest", "")}
+
+
+def _tool_list_courses(arguments: dict[str, Any], index: CourseIndex) -> dict[str, Any]:
+    items = _materials(index)
+    courses = []
+    for course in sorted({item.course for item in items}, key=str.casefold):
+        group = [item for item in items if item.course == course]
+        courses.append({"name": course, "materials": len(group), "kinds": dict(Counter(item.kind for item in group)),
+                        "weeks": sorted({item.week for item in group if item.week is not None}),
+                        "size": sum(_metadata(index, item)["size"] for item in group)})
+    text = "\n".join([f"{len(courses)} course(s), {len(items)} material(s)"] +
+                     [f"- {course['name']} — {course['materials']} material(s); kinds: {course['kinds']}" for course in courses])
+    if not courses:
+        text = "No courses indexed. Choose a materials root or refresh the index after downloading files."
+    return _result({"index": _summary(index), "courses": courses}, text)
+
+
+def _tool_search_materials(arguments: dict[str, Any], index: CourseIndex) -> dict[str, Any]:
+    query = _str_arg(arguments, "query", required=True, maximum=1000)
+    course = _str_arg(arguments, "course")
+    if course:
+        course = _resolve_course(index, course)
+        if course is None:
+            return _tool_error("unknown_course", "Course name is unknown or ambiguous; use list_courses.")
+    offset = _int_arg(arguments, "offset", default=0, minimum=0, maximum=MAX_TEXT_OFFSET)
+    limit = _int_arg(arguments, "limit", default=DEFAULT_SEARCH_LIMIT, minimum=1, maximum=MAX_SEARCH_LIMIT)
+    safe = _materials(index)
+    scoped = CourseIndex(index.root, index.generated_at, {})
+    for item in safe:
+        scoped.courses.setdefault(item.course, []).append(item)
+    matches = scoped.search(query, course=course or None, limit=0)
+    page = [_metadata(index, item) for item in matches[offset:offset + limit]]
+    for metadata, item in zip(page, matches[offset:offset + limit]):
+        position = item.text.casefold().find(query.casefold())
+        start = max(0, position - 80)
+        metadata["snippet"] = item.text[start:start + 240] if position >= 0 else ""
+    data = {"query": query, "course": course or None, "materials": page, "total": len(matches),
+            "offset": offset, "limit": limit, "next_offset": offset + len(page) if offset + len(page) < len(matches) else None,
+            "generated_at": index.generated_at, "search_scope": "names_and_indexed_text_previews"}
+    text = f"{len(page)} result(s) of {len(matches)} for {query!r}\n" + "\n".join(
+        f"- {item['course']} / {item['course_relative_path']}\n  id: {item['id']}\n  path: {item['path']}" for item in page)
+    return _result(data, text)
+
+
+def _tool_get_material_text(arguments: dict[str, Any], index: CourseIndex) -> dict[str, Any]:
+    identifier = _str_arg(arguments, "id", maximum=100)
+    requested = _str_arg(arguments, "path")
+    if not identifier and not requested:
+        raise McpError(INVALID_PARAMS, "Provide 'id' or 'path'")
+    offset = _int_arg(arguments, "offset", default=0, minimum=0, maximum=MAX_TEXT_OFFSET)
+    length = _int_arg(arguments, "length", default=MATERIAL_TEXT_CHARS, minimum=1, maximum=MAX_TEXT_LENGTH)
+    material, ambiguous = _find_material(index, identifier, requested)
+    if material is None:
+        return _tool_error("ambiguous_material" if ambiguous else "material_not_found",
+                           "Material is ambiguous; use its stable ID." if ambiguous else "Material was not found inside the configured index root.")
+    metadata = _metadata(index, material)
+    path = _safe_path(index, material)
+    if path is None or not metadata["available"]:
+        return _tool_error("material_unavailable", "The indexed file is unavailable. Refresh the index.")
+    if metadata["size"] > MAX_MATERIAL_BYTES:
+        return _tool_error("material_too_large", f"Text extraction is limited to files of {MAX_MATERIAL_BYTES} bytes.")
+    try:
+        bounded_length = max(0, min(length, MAX_READ_CHARS - offset))
+        with redirect_stdout(io.StringIO()):
+            extracted = read_material_text(path, offset=offset, length=max(1, bounded_length))
+    except OSError:
+        return _tool_error("material_unreadable", "The indexed file could not be read.")
+    segment = extracted["text"][:bounded_length]
+    more = bool(extracted["truncated"]) or len(extracted["text"]) > bounded_length
+    read_limit_reached = (bool(extracted.get("extraction_limited")) and extracted["next_offset"] is None) or (more and offset + len(segment) >= MAX_READ_CHARS)
+    state = extracted["text_state"]
+    data = {"material": metadata, "text": segment, "offset": offset, "length": len(segment),
+            "requested_length": length, "next_offset": extracted["next_offset"] if more and not read_limit_reached else None,
+            "truncated": more, "text_available": state == "available", "source": "file",
+            "text_status": "available" if state == "available" else "unavailable", "text_state": state,
+            "read_limit_reached": read_limit_reached, "segments": extracted.get("segments", []),
+            "total_chars": extracted.get("total_chars", 0), "extraction_limited": extracted.get("extraction_limited", False),
+            "reason": extracted.get("reason", "")}
+    return _result(data, f"{material.course} / {material.rel_path}\nid: {metadata['id']}\npath: {metadata['path']}\n"
+                   f"offset: {offset} | length: {len(segment)}\n\n--- text ---\n" +
+                   (segment if state == "available" else "No text available: " + data["reason"]), error=state == "error")
+
+
+def _tool_course_overview(arguments: dict[str, Any], index: CourseIndex) -> dict[str, Any]:
+    course = _resolve_course(index, _str_arg(arguments, "course", required=True))
+    if course is None:
+        return _tool_error("unknown_course", "Course name is unknown or ambiguous; use list_courses.")
+    offset = _int_arg(arguments, "offset", default=0, minimum=0, maximum=MAX_TEXT_OFFSET)
+    limit = _int_arg(arguments, "limit", default=DEFAULT_SEARCH_LIMIT, minimum=1, maximum=MAX_SEARCH_LIMIT)
+    materials = sorted([item for item in _materials(index) if item.course == course],
+                       key=lambda item: (item.week is None, item.week or 0, item.kind, item.rel_path.casefold()))
+    page = [_metadata(index, item) for item in materials[offset:offset + limit]]
+    data = {"course": course, "total": len(materials), "kinds": dict(Counter(item.kind for item in materials)),
+            "weeks": sorted({item.week for item in materials if item.week is not None}), "materials": page,
+            "offset": offset, "limit": limit, "next_offset": offset + len(page) if offset + len(page) < len(materials) else None,
+            "generated_at": index.generated_at}
+    text = f"{course} — {len(materials)} material(s)\n" + "\n".join(
+        f"- {item['course_relative_path']} | week: {item['week']} | kind: {item['kind']} | id: {item['id']}" for item in page)
+    return _result(data, text)
+
+
+def _scan(root: Path) -> CourseIndex:
+    return scan_library(root)
+
+
+def _tool_index_status(arguments: dict[str, Any], index: CourseIndex, library: LibraryService | None = None) -> dict[str, Any]:
+    refresh = arguments.get("refresh", False)
+    if not isinstance(refresh, bool):
+        raise McpError(INVALID_PARAMS, "'refresh' must be a boolean")
+    if refresh:
+        try:
+            updated = library.refresh() if library is not None else _scan(_root(index))
+        except (OSError, ValueError, RuntimeError):
+            return _tool_error("refresh_failed", "The declared material directories could not be scanned; the existing index was retained.")
+        index.root, index.generated_at, index.courses = updated.root, updated.generated_at, updated.courses
+        if isinstance(index, LibraryIndex) and isinstance(updated, LibraryIndex):
+            index.revision, index.config_revision = updated.revision, updated.config_revision
+            index.sources, index.text_states, index.manifest = updated.sources, updated.text_states, updated.manifest
+    data = {**_summary(index), "refreshed": refresh}
+    if library is not None:
+        status = library.status()
+        data.update(needs_refresh=status["needs_refresh"], index_error=status["error"])
+    return _result(data, f"{data['materials']} material(s) across {data['courses']} course(s)\nroot: {data['root']}\n"
+                   f"generated_at: {data['generated_at']}\nrefreshed: {refresh}")
+
+
+_TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], CourseIndex], dict[str, Any]]] = {
+    "list_courses": _tool_list_courses, "search_materials": _tool_search_materials,
+    "get_material_text": _tool_get_material_text, "course_overview": _tool_course_overview,
+    "index_status": _tool_index_status,
+}
+
+
+def handle_request(request: object, index: CourseIndex, library: LibraryService | None = None,
+                   *, library_unavailable: bool = False, index_unavailable: bool = False) -> dict[str, Any] | None:
+    if not isinstance(request, dict):
+        return _error(None, INVALID_REQUEST, "Request must be a JSON object")
+    req_id = request.get("id")
+    method = request.get("method")
+    if request.get("jsonrpc") != JSONRPC_VERSION or not isinstance(method, str) or not method:
+        return _error(req_id, INVALID_REQUEST, "Invalid JSON-RPC request")
+    if "id" not in request:
         return None
-
-    if requested in index.courses:
-        return requested
-
-    needle = requested.strip().lower()
-    for name in names:
-        if name.lower() == needle:
-            return name
-
-    partial = [name for name in names if needle in name.lower()]
-    if len(partial) == 1:
-        return partial[0]
-    return None
-
-
-def _find_material(index: CourseIndex, path: str) -> Material | None:
-    """按绝对路径 → 相对路径 → 路径后缀 → 文件名 依次匹配一份材料"""
-    needle = _normalize_path(path)
-    if not needle:
-        return None
-
-    items = index.all_materials()
-
-    for item in items:
-        if _normalize_path(item.path) == needle:
-            return item
-    for item in items:
-        if _normalize_path(item.rel_path) == needle:
-            return item
-    for item in items:
-        if (_normalize_path(item.path).endswith("/" + needle)
-                or _normalize_path(item.rel_path).endswith("/" + needle)):
-            return item
-
-    stem = Path(needle).stem
-    for item in items:
-        if item.name.lower() == stem:
-            return item
-    return None
-
-
-def _normalize_path(path: str) -> str:
-    """统一分隔符 + 小写，便于跨平台比较"""
-    return str(path or "").strip().replace("\\", "/").rstrip("/").lower()
-
-
-def _group_by_week(materials: list[Material]) -> list[tuple[int | None, list[Material]]]:
-    """按周次分组；无周次的一组排在最后"""
-    grouped: dict[int | None, list[Material]] = {}
-    for item in materials:
-        grouped.setdefault(item.week, []).append(item)
-
-    known = sorted((w for w in grouped if w is not None))
-    groups: list[tuple[int | None, list[Material]]] = [
-        (week, sorted(grouped[week], key=revision_sort_key)) for week in known
-    ]
-    if None in grouped:
-        groups.append((None, sorted(grouped[None], key=revision_sort_key)))
-    return groups
+    if req_id is None or isinstance(req_id, bool) or not isinstance(req_id, (str, int)):
+        return _error(None, INVALID_REQUEST, "Invalid request ID")
+    params = request.get("params", {})
+    if not isinstance(params, dict):
+        return _error(req_id, INVALID_PARAMS, "'params' must be an object")
+    try:
+        if method == "initialize":
+            requested = params.get("protocolVersion", PROTOCOL_VERSION)
+            if not isinstance(requested, str):
+                raise McpError(INVALID_PARAMS, "'protocolVersion' must be a string")
+            version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
+            result = {"protocolVersion": version, "capabilities": {"tools": {}},
+                      "serverInfo": {"name": SERVER_NAME, "version": __version__},
+                      "instructions": "Provides local source materials only. Plan study, summarise and quiz in your Agent. Use stable material IDs and follow next_offset when reading text."}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            if params.get("cursor") not in (None, ""):
+                raise McpError(INVALID_PARAMS, "Unknown tools cursor")
+            result = {"tools": copy.deepcopy(TOOLS)}
+        elif method == "tools/call":
+            name = params.get("name")
+            if not isinstance(name, str) or name not in _TOOL_HANDLERS:
+                raise McpError(INVALID_PARAMS, "Unknown or missing tool name")
+            arguments = params.get("arguments", {})
+            if not isinstance(arguments, dict):
+                raise McpError(INVALID_PARAMS, "'arguments' must be an object")
+            schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == name)
+            if set(arguments) - set(schema["properties"]):
+                raise McpError(INVALID_PARAMS, "Unknown tool argument")
+            if library_unavailable:
+                result = _tool_error("library_unavailable", "The configured library manifest could not be read.")
+            elif index_unavailable:
+                result = _tool_error("index_unavailable", "The configured legacy index could not be read.")
+            elif library is not None:
+                try:
+                    current = library.get_index()
+                    result = _tool_index_status(arguments, current, library) if name == "index_status" else _TOOL_HANDLERS[name](arguments, current)
+                except LibraryError:
+                    result = _tool_error("library_unavailable", "The configured library manifest could not be read.")
+            else:
+                result = _TOOL_HANDLERS[name](arguments, index)
+        else:
+            return _error(req_id, METHOD_NOT_FOUND, "Unknown method: " + method)
+    except McpError as error:
+        return _error(req_id, error.code, error.message)
+    except Exception:
+        return _error(req_id, INTERNAL_ERROR, "Internal server error")
+    return {"jsonrpc": JSONRPC_VERSION, "id": req_id, "result": result}
 
 
-# ─── 内部函数：文本渲染 ─────────────────────────────────────
-
-def _material_lines(
-    materials: list[Material],
-    *,
-    numbered: bool = False,
-    with_path: bool = False,
-) -> list[str]:
-    """把材料渲染成清单行"""
-    lines: list[str] = []
-    for number, item in enumerate(materials, start=1):
-        bullet = f"{number}." if numbered else "-"
-        lines.append(
-            f"{bullet} [{item.kind}] {item.course} / {item.rel_path} "
-            f"(week {_week_label(item.week)}, {_format_size(item.size)})"
-        )
-        if with_path:
-            lines.append(f"   path: {item.path}")
-    return lines
+def empty_index(root: str | Path | None = None) -> CourseIndex:
+    return CourseIndex(str(Path(root or Path.cwd()).expanduser().resolve()), datetime.now(timezone.utc).isoformat(), {})
 
 
-def _kind_breakdown(materials: list[Material]) -> str:
-    """类型分布，如 'lecture 3, lab 1'"""
-    counter = Counter(item.kind or "other" for item in materials)
-    ordered = sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
-    return ", ".join(f"{kind} {count}" for kind, count in ordered)
+def load_server_index(index_path: str | Path | None = None, root: str | Path | None = None,
+                      library_path: str | Path | None = None) -> CourseIndex:
+    if library_path is not None:
+        return LibraryService(library_path).get_index()
+    loaded = load_index(index_path) if index_path is not None else load_index(Path.cwd() / INDEX_FILENAME) if root is None else None
+    if index_path is not None and loaded is None:
+        raise LibraryError("index_unavailable", "The configured legacy index could not be read")
+    if loaded is not None:
+        loaded.root = str(Path(root or loaded.root or Path(index_path or INDEX_FILENAME).parent).expanduser().resolve())
+        safe = CourseIndex(loaded.root, loaded.generated_at, {})
+        for item in _materials(loaded):
+            safe.courses.setdefault(item.course, []).append(item)
+        return safe
+    target = Path(root or Path.cwd()).expanduser().resolve()
+    return _scan(target) if target.is_dir() else empty_index(target)
 
 
-def _week_span(materials: list[Material]) -> str:
-    """周次跨度，如 '1-5'、'3'；全无周次时返回空串"""
-    weeks = sorted({item.week for item in materials if item.week is not None})
-    if not weeks:
-        return ""
-    if len(weeks) == 1:
-        return str(weeks[0])
-    return f"{weeks[0]}-{weeks[-1]}"
+def _write_message(stream: TextIO, message: dict[str, Any]) -> None:
+    stream.write(json.dumps(message, ensure_ascii=True, allow_nan=False) + "\n")
+    stream.flush()
 
 
-def _week_label(week: int | None) -> str:
-    """周次的短标签"""
-    return str(week) if week is not None else "n/a"
+def serve(index_path: str | Path | None = None, root: str | Path | None = None,
+          stdin: TextIO | None = None, stdout: TextIO | None = None,
+          library_path: str | Path | None = None) -> None:
+    in_stream, out_stream = stdin if stdin is not None else sys.stdin, stdout if stdout is not None else sys.stdout
+    if stdin is None and hasattr(in_stream, "reconfigure"):
+        in_stream.reconfigure(encoding="utf-8")
+    if stdout is None and hasattr(out_stream, "reconfigure"):
+        out_stream.reconfigure(encoding="utf-8")
+    library: LibraryService | None = None
+    unavailable = False
+    index_unavailable = False
+    try:
+        if library_path is not None:
+            library = LibraryService(library_path)
+            index = library.get_index()
+        else:
+            index = load_server_index(index_path, root)
+    except Exception:
+        library = None
+        index = empty_index(root)
+        unavailable = library_path is not None
+        index_unavailable = index_path is not None and library_path is None
+    try:
+        while True:
+            line = in_stream.readline(MAX_REQUEST_CHARS + 1)
+            if not line:
+                return
+            if len(line) > MAX_REQUEST_CHARS:
+                while line and not line.endswith("\n"):
+                    line = in_stream.readline(MAX_REQUEST_CHARS + 1)
+                _write_message(out_stream, _error(None, INVALID_REQUEST, "Request is too large"))
+                continue
+            if not line.strip():
+                continue
+            try:
+                request = json.loads(line)
+            except (ValueError, json.JSONDecodeError):
+                _write_message(out_stream, _error(None, PARSE_ERROR, "Parse error"))
+                continue
+            if isinstance(request, dict) and request.get("method") == "tools/call":
+                if library_path is not None and library is None:
+                    # A GUI may create or repair the manifest after this process starts.
+                    # Retry only that explicitly configured source; never authorize cwd.
+                    try:
+                        candidate = LibraryService(library_path)
+                        current = candidate.get_index()
+                    except Exception:
+                        unavailable = True
+                    else:
+                        library, index, unavailable = candidate, current, False
+                elif index_unavailable and index_path is not None:
+                    try:
+                        current = load_server_index(index_path, root)
+                    except Exception:
+                        pass
+                    else:
+                        index, index_unavailable = current, False
+            response = handle_request(request, index, library, library_unavailable=unavailable,
+                                      index_unavailable=index_unavailable)
+            if response is not None:
+                _write_message(out_stream, response)
+    except (KeyboardInterrupt, EOFError, OSError):
+        return
 
 
-def _week_heading(week: int | None) -> str:
-    """分组标题"""
-    return f"Week {week}" if week is not None else "No week detected"
+def _parse_path_arguments(argv: list[str]) -> argparse.Namespace:
+    """Reject malformed explicit scopes before a server can inspect any files."""
+    parser = argparse.ArgumentParser(description="Local Moodle materials MCP server", allow_abbrev=False)
+    parser.add_argument("--index", "--index-path", dest="index_path", metavar="FILE")
+    parser.add_argument("--root", metavar="DIR")
+    parser.add_argument("--library", metavar="FILE")
+    arguments = parser.parse_args(argv)
+    for name in ("index_path", "root", "library"):
+        value = getattr(arguments, name)
+        if value is not None and not value.strip():
+            parser.error("--" + name.replace("_", "-") + " requires a non-empty path")
+    if arguments.library is not None and (arguments.index_path is not None or arguments.root is not None):
+        parser.error("--library cannot be combined with --root or --index")
+    return arguments
 
-
-def _format_size(size: int) -> str:
-    """人类可读的体积"""
-    value = float(max(int(size or 0), 0))
-    if value < 1024:
-        return f"{int(value)} B"
-    for unit in ("KB", "MB", "GB"):
-        value /= 1024
-        if value < 1024 or unit == "GB":
-            return f"{value:.1f} {unit}"
-    return f"{value:.1f} GB"
-
-
-# ─── 命令行入口 ─────────────────────────────────────────────
 
 def _parse_argv(argv: list[str]) -> tuple[str | None, str | None]:
-    """
-    解析 `--index PATH` / `--root PATH`（沿用项目不用 argparse 的习惯）
-
-    :param argv: 不含程序名的参数列表
-    :returns: (index_path, root)，未给出为 None
-    """
-    index_path: str | None = None
-    root: str | None = None
-
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        nxt = argv[i + 1] if i + 1 < len(argv) else None
-        if arg in ("--index", "--index-path") and nxt:
-            index_path = nxt
-            i += 2
-        elif arg == "--root" and nxt:
-            root = nxt
-            i += 2
-        else:
-            i += 1
-
-    return index_path, root
+    arguments = _parse_path_arguments(argv)
+    return arguments.index_path, arguments.root
 
 
-if __name__ == "__main__":  # pragma: no cover
-    _cli_index, _cli_root = _parse_argv(sys.argv[1:])
-    serve(index_path=_cli_index, root=_cli_root)
+def _parse_library_arg(argv: list[str]) -> str | None:
+    return _parse_path_arguments(argv).library
+
+
+if __name__ == "__main__":
+    _index, _folder = _parse_argv(sys.argv[1:])
+    serve(index_path=_index, root=_folder, library_path=_parse_library_arg(sys.argv[1:]))

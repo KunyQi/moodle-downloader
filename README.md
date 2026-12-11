@@ -2,8 +2,8 @@
 
 # moodle-downloader
 
-**一键同步 UNSW Moodle 课件到本地，然后让 AI 陪你复习。**
-**Sync your UNSW Moodle course materials — then let AI revise them with you.**
+**同步 UNSW Moodle 课件，通过 MCP 向 Agent 提供本地资料。**
+**Sync UNSW Moodle materials and provide local source files to your Agent through MCP.**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -17,7 +17,7 @@
 
 <div align="center">
 
-**下载器 + AI 复习助手**　·　Okta SSO 登录　·　24 线程并行　·　MCP · Obsidian · Jupyter　·　中 / EN
+**下载器 + 本地资料 MCP**　·　Okta SSO 登录　·　24 线程并行　·　中 / EN
 
 </div>
 
@@ -36,43 +36,49 @@
 
 `moodle-downloader` 是一个面向 UNSW Moodle（`moodle.telt.unsw.edu.au`）的课程资料下载器。它通过真实浏览器完成 Okta SSO 登录，自动列出你已选的课程，深度扫描课程页面里的 PDF、PPT 等文件，然后并行下载到本地。重复运行时只会补齐新增文件——把它当成课件的"同步"工具即可。
 
-**但下载只是开始。** v2.2.0 起，它内置一个 [MCP](https://modelcontextprotocol.io) 服务，把你的课件变成 **AI agent 能直接查询的知识库**——Claude Code、Claude Desktop 连上之后就能搜课件、看课程总览、排间隔重复复习计划，用你自己的讲义出题考你。还能一键导出 Obsidian 知识库和 Jupyter 复习笔记本。
+下载器通过本机 MCP 提供课程列表、资料搜索、原文和索引状态。复习计划、讲解与出题由你选择的外部 Agent 完成。
 
-👉 **[跳到「接入 AI Agent 复习」](#ai-revision)**
+👉 **[跳到「接入 Agent（MCP）」](#ai-revision)**
 
 <p align="center">
-  <img src="assets/demo-zh.png" alt="moodle-downloader 终端演示（由真实界面渲染生成）" width="760">
+  <img src="assets/gui-home-zh.png" alt="底部 Dock 与双外观桌面 GUI：课程选择与同步（离线演示数据）" width="1000">
 </p>
+
+外观预览：[扁平](assets/gui-home-zh.png) · [拟物](assets/gui-home-tactile-zh.png) · [校徽启动页](assets/gui-welcome-tactile.png)。
 
 ### 工作原理
 
-1. **登录一次** —— 弹出真实浏览器窗口完成 Okta 验证，登录状态本地保存复用
+1. **浏览器登录** —— 优先检查应用保存的会话；需要时打开所选浏览器，完成 Moodle 登录
 2. **选择课程** —— 自动列出你已选的全部课程，输入编号即可
 3. **深度扫描** —— 遍历课程主页与子页面，挖出所有嵌套课件链接
 4. **并行下载** —— 多线程同时下载，已有文件自动跳过，只补新增
-5. **交给 AI** —— 索引课件，接上 agent，开始复习
+5. **提供资料** —— 索引课件，通过 MCP 交给你选择的 Agent
 
 ### 亮点
 
-- 🤖 **AI Agent 接入（MCP）** —— 内置 MCP 服务，Claude Code / Claude Desktop 等客户端直接连；5 个工具覆盖检索、总览与复习排期，手写 JSON-RPC，零额外依赖
-- 🧠 **间隔重复复习计划** —— 按周次与材料类型排序，摊到 N 天，自动安排 d-1 / d-3 / d-7 回顾
-- 📓 **Obsidian 知识库 + Jupyter 笔记本** —— 一条命令导出，笔记带 frontmatter、双链与「空白回忆」自测区
-- **真实浏览器登录，支持 Okta SSO** —— 通过 Selenium 打开浏览器窗口完成登录，cookies 本地持久化并复用，通常只需登录一次
+- **Agent 资料接口（MCP）** —— 5 项工具提供课程、检索、总览、分页正文与索引刷新；稳定资料 ID、根目录边界和原文保持，复习由 Agent 组织
+- **真实浏览器登录，支持 Okta SSO** —— 按需在浏览器中完成验证，有效会话保存在应用本机缓存中
 - **自动列出已选课程** —— 从 Moodle 首页读取你的课程列表，按编号选择，或直接输入课程 ID
 - **深度扫描** —— 除课程主页外，还会钻入子页面，找到别的工具漏掉的嵌套 / 内嵌文件
 - **并行下载** —— 默认 24 线程（可通过 `config.toml` 或 `--workers` 调整）
-- **精致的终端界面** —— 带 ETA 的进度条、含文件类型图标的扫描结果表格、下载报告仪表盘和结果横幅（基于 Rich）
+- **原生桌面工具** —— 连接首页、底部 Dock、扁平与拟物双外观、多课程队列、扫描预览、失败重试；语言与外观即时切换，保留输入、勾选和后台任务；另保留 TUI 与纯文本入口
 - **增量同步** —— 已存在于磁盘的文件自动跳过，随时重跑，只下新增
 - **原子写入** —— 先写 `.part` 临时文件再重命名，绝不留下损坏的半成品
 - **按关键词与扩展名过滤** —— 在 `config.toml` 中配置，只下你关心的文件
 - **自动识别课程名** —— 文件保存到与课程同名的文件夹
 - **中英双语界面**（v2.1.0 新增）—— `--lang en` 或配置文件一行切换
-- **浏览器自动检测** —— Chrome → Edge → Firefox 依次尝试，也可用 `--browser` 强制指定
+- **浏览器自动检测** —— Edge → Chrome → Firefox 依次尝试，也可用 `--browser` 指定其中一种
 - **崩溃保护** —— 出错时控制台绝不闪退，错误信息完整可见
 - **Windows 一键启动** —— 双击 `启动下载器.bat` 即可使用
 - **隐私优先** —— 全程本地运行，不经手你的密码，不收集也不上传任何数据
 
 ### 安装
+
+Windows 便携版：解压 `dist/downloader-windows-x64.zip`，打开 `downloader/downloader.exe`；命令行使用 `downloader/moodle-dl.exe --help`。保留同目录的 `_internal` 文件夹，无需安装 Python。
+
+桌面源码版安装与启动：`python -m pip install -r requirements-gui.txt`，然后 `python -m moodle_scraper.gui`。详细功能与打包方法见 [桌面使用说明](docs/desktop.md)。下方依赖适用于原有命令行入口。
+
+连接时先检查应用保存的 Moodle 会话，失效或不存在时打开浏览器登录窗口。自动模式依次尝试 Edge → Chrome → Firefox；显式指定后只使用所选浏览器。请在浏览器内完成学校要求的登录或验证，成功后的会话保存在本机以供后续连接使用。
 
 需要 **Python 3.11+**。
 
@@ -82,27 +88,40 @@ cd moodle-downloader
 pip install -r requirements.txt
 ```
 
-依赖：`requests`、`beautifulsoup4`、`selenium`、`rich`。
+依赖：`requests`、`beautifulsoup4`、`selenium`、`rich`、`textual`。
 
 另外需要至少一个浏览器驱动（与你的浏览器版本匹配）：
 
 | 浏览器 | 驱动 |
 | --- | --- |
-| Chrome | [chromedriver](https://chromedriver.chromium.org/) |
 | Edge | [msedgedriver](https://developer.microsoft.com/microsoft-edge/tools/webdriver/) |
+| Chrome | [chromedriver](https://chromedriver.chromium.org/) |
 | Firefox | [geckodriver](https://github.com/mozilla/geckodriver/releases) |
 
 ### 使用
 
 ```bash
+python -m moodle_scraper.gui       # 原生桌面 GUI
+python main.py --gui              # 桌面入口别名
 python main.py                    # 自动登录 → 列出课程 → 选择下载
 python main.py 98120              # 直接下载课程 98120
 python main.py --browser chrome   # 指定浏览器 (chrome / edge / firefox)
 python main.py --lang en          # 界面语言 (zh / en)
-python main.py --workers 8        # 并行下载线程数
+python main.py --workers 8        # 同时下载 8 个文件（旧参数保留）
+python main.py --show-config      # 只查看本次设置，不登录
+python main.py 98120 --jobs standard --types pdf,ppt --all-names
+python -m moodle_scraper --courses 95383,98120 --output ./materials
+python main.py --tui              # 强制使用全屏交互界面
+python main.py --plain            # 使用逐行输出界面
 ```
 
-Windows 用户也可以直接双击 `启动下载器.bat`。
+参数与设置说明见 [CLI 使用说明](docs/cli.md)。命令行覆盖仅用于本次运行，不改写配置文件。
+
+Windows 用户也可以直接双击 `启动下载器.bat` 打开桌面 GUI。
+
+交互终端默认进入全屏 TUI。启动页按 Enter 开始；输入框支持序号、课程 ID 和确认回答，方向键可选择课程，Tab 切换焦点。`/help` 查看命令，`/retry` 再次运行当前任务，`/clear` 清空活动记录，`/quit` 或 Ctrl+C 退出。输出被重定向时自动使用逐行界面。
+
+界面预览由实际应用离线渲染：`python scripts/gen_tui_assets.py`。
 
 首次运行会打开浏览器窗口，在其中完成 Okta 登录即可；登录状态会保存在本地的 `moodle_cookies.json` 中，之后的运行通常无需再次登录。**该文件包含你的会话凭据，请勿提交到版本库或分享给他人。**
 
@@ -122,59 +141,33 @@ file_extensions = [".pdf", ".ppt", ".pptx"]  # 扩展名白名单（留空 = 全
 language = "zh"                           # 界面语言: "zh" 或 "en"
 
 [browser]
-# type = "chrome"                         # 留空 = 自动检测 (chrome → edge → firefox)
+# browser = "chrome"                      # 留空 = 自动检测 (edge → chrome → firefox)
 ```
 
 <a id="ai-revision"></a>
 
-### 🤖 接入 AI Agent 复习（v2.2.0 新增）
+<a id="ai-revision"></a>
+### 接入 Agent（MCP）
 
-下载只是第一步。这些命令把硬盘上的课件变成**可检索的知识库**，让 Claude Code、Claude Desktop 等 AI agent 直接带你复习——全部操作本地文件，**无需登录**。
-
-```bash
-python main.py --index                      # 索引本地课件（默认当前目录）
-python main.py --obsidian vault             # 导出 Obsidian 知识库
-python main.py --obsidian vault --copy-files  # 同时把原文件复制进库
-python main.py --notebook revision.ipynb --days 7   # 生成复习 notebook
-```
-
-**MCP 服务 —— agent 的接入点**
+下载器提供本地资料，复习安排、总结与出题由外部 Agent 完成。本地资料功能无需 Moodle 登录。
 
 ```bash
-python -m moodle_scraper.mcp_server --root .
+python main.py --index   # 建立本地课件索引
 ```
 
-这是一个标准 [MCP](https://modelcontextprotocol.io) 服务（stdio / JSON-RPC，零额外依赖），任何 MCP 客户端都能接。在 Claude Code 里注册：
-
-```bash
-claude mcp add moodle -- python -m moodle_scraper.mcp_server --root /path/to/materials
-```
-
-暴露 5 个工具：
+在资料库统一管理默认目录和关联课程目录，再从 **Agent / MCP** 复制配置。便携版使用 `moodle-agent.exe --library <library.json绝对路径>`；源码版使用 Python 和包内 `moodle_scraper/mcp_entry.py` 的绝对路径。下载完成后发布共享索引，已连接的 MCP 在下一次查询时自动读取新版本；单根目录兼容入口 `--root` 保留。配置示例、参数边界和协议版本见 [Agent / MCP 使用说明](docs/agent.md)。
 
 | 工具 | 作用 |
 | --- | --- |
-| `list_courses` | 列出本地已有的课程与材料统计 |
-| `search_materials` | 按关键词全文检索课件 |
-| `get_material_text` | 取出某份材料的正文 |
-| `course_overview` | 按周次 / 类型总览一门课 |
-| `revision_plan` | 把材料分配到 N 天的复习计划，含 d-1/d-3/d-7 间隔重复 |
+| `list_courses` | 本地课程与资料统计 |
+| `search_materials` | 按名称和索引正文预览搜索，分页返回稳定 ID 与元数据 |
+| `get_material_text` | 用 ID 或无歧义的已索引路径，分页读取原文 |
+| `course_overview` | 按周次和类型返回分页资料总览 |
+| `index_status` | 查看索引；`refresh=true` 发现新下载资料 |
 
-接上之后，直接用大白话跟 agent 说：
+搜索每页最多 200 条，正文每段最多 16,000 字符，Agent 按 `next_offset` 继续读取。只能读取配置根目录内已索引的支持格式，不能任意读取系统路径。PDF 正文提取使用可选 `pypdf`；扫描 PDF 或不支持的文档会明确说明无可提取正文。路径、机器字段及原文不自动翻译。
 
-```text
-我 PHYS1231 下周考试，帮我排个 5 天复习计划
-Week 3 讲了什么？用讲义里的内容出 5 道题考我
-把所有提到「热力学第二定律」的材料找出来
-```
-
-agent 会调用上面的工具读你**本地真实的课件**来回答——不是凭空编的。
-
-**Obsidian 知识库**：每门课一个 MOC 索引页，材料按周分目录，每篇笔记带 YAML frontmatter（课程 / 周次 / 类型 / 标签）、原文件嵌入、`## 复习要点` 空白区和正文摘要，互相 wikilink 连通。
-
-**复习 Skill**：仓库内含 [`skills/moodle-revision/`](skills/moodle-revision/)，让支持 Skills 的 agent 学会一整套流程：选课 → 看总览 → 排间隔重复计划 → 用真实材料出题考你。
-
-> 💡 **全文检索是可选增强**：PDF 正文提取需要 `pip install pypdf`（懒加载，不装也能跑，只是检索退化为按文件名匹配）。`.txt` / `.md` 无需任何额外依赖。
+服务支持 stdio 和使用 `initialize` 的 MCP 2024-11-05 至 2025-11-25，未宣称支持 2026-07-28 的无握手模式。
 
 ### 测试
 
@@ -204,7 +197,7 @@ python -m pytest tests/ -q
 <details>
 <summary><b>Cookie 过期了怎么办？</b></summary>
 
-什么都不用做。工具每次启动都会先探测本地会话是否有效，失效时自动重新弹出浏览器让你登录一次，之后继续复用。
+工具会先检查应用保存的本地会话；需要登录时打开所选浏览器的登录窗口。按浏览器提示完成学校要求的登录或验证，新的会话会保存在本机以供后续连接使用。
 </details>
 
 <details>
@@ -228,7 +221,7 @@ python -m pytest tests/ -q
 <details>
 <summary><b>AI 功能会把我的课件传到云端吗？</b></summary>
 
-工具本身不会。MCP 服务只在你本机运行，通过标准输入输出把数据交给你自己选择的 agent 客户端；索引、Obsidian 库、notebook 也都只写在本地磁盘。
+MCP 服务在本机运行，通过标准输入输出把请求到的资料交给你选择的 Agent 客户端，索引保存在本地。
 
 需要留意的是：**当你让某个云端 AI（比如 Claude）读取这些内容时，被读到的那部分自然会发送给该服务商**——这取决于你用的是哪个 agent，与本工具无关。想完全离线，可以接本地模型。
 </details>
@@ -236,7 +229,7 @@ python -m pytest tests/ -q
 <details>
 <summary><b>没有 AI 也能用吗？</b></summary>
 
-当然。下载、扫描、过滤这些核心功能完全独立，AI 层是可选的。就算只用 `--obsidian` 导出知识库自己看，也不需要任何 agent。
+可以直接使用下载、扫描、过滤和本地索引；连接外部 Agent 是可选步骤。
 </details>
 
 ### 许可证
@@ -255,43 +248,49 @@ python -m pytest tests/ -q
 
 `moodle-downloader` is a course-material downloader for UNSW Moodle (`moodle.telt.unsw.edu.au`). It signs you in through a real browser window (Okta SSO), lists the courses you are enrolled in, deep-scans course pages for PDFs, PPTs and other files, and downloads them in parallel. Re-running it only fetches what's new — think of it as "sync" for your lecture materials.
 
-**But downloading is only the start.** Since v2.2.0 it ships an [MCP](https://modelcontextprotocol.io) server that turns your materials into **a knowledge base AI agents can query directly** — connect Claude Code or Claude Desktop and it can search your files, summarise a course, build a spaced-repetition plan, and quiz you from your own lecture notes. One command also exports an Obsidian vault and a Jupyter revision notebook.
+The local MCP server supplies course lists, material search, original text and index status. Your external Agent handles study plans, explanation and quizzes.
 
-👉 **[Jump to "AI agent revision"](#ai-revision-en)**
+👉 **[Jump to "Agent material access"](#ai-revision-en)**
 
 <p align="center">
-  <img src="assets/demo-en.png" alt="moodle-downloader terminal demo (rendered from the real UI)" width="760">
+  <img src="assets/gui-home-en.png" alt="Native desktop tool with bottom dock, two appearances and course sync (offline demo data)" width="1000">
 </p>
+
+Appearance previews: [Flat](assets/gui-home-en.png) · [Tactile](assets/gui-home-tactile-en.png) · [Welcome](assets/gui-welcome-tactile.png).
 
 ### How it works
 
-1. **Log in once** — a real browser window opens for Okta verification; your session is saved and reused
+1. **Browser sign-in** — check the app’s saved session first, then open the selected browser to sign in to Moodle when needed
 2. **Pick a course** — all your enrolled courses are listed automatically; just type a number
 3. **Deep scan** — the course page and its sub-pages are crawled to surface every nested file link
 4. **Parallel download** — multi-threaded downloads that skip anything already on disk
-5. **Hand it to AI** — index the files, connect an agent, start revising
+5. **Provide materials** — index local files and connect your chosen Agent through MCP
 
 ### Highlights
 
-- 🤖 **AI agent access (MCP)** — a built-in MCP server any client can connect to (Claude Code, Claude Desktop); 5 tools covering search, overview and revision planning, hand-rolled JSON-RPC with zero extra dependencies
-- 🧠 **Spaced-repetition planning** — materials ordered by week and kind, spread across N days, with automatic d-1 / d-3 / d-7 review slots
-- 📓 **Obsidian vault + Jupyter notebook** — one command each; notes ship with frontmatter, wikilinks and blank-recall self-testing
-- **Real-browser login with Okta SSO** — Selenium opens a browser window for you to sign in; cookies are persisted locally and reused, so login is usually one-time
+- **Agent material access (MCP)** — five tools for courses, search, overview, paged original text and index refresh; stable IDs and explicit root boundaries
+- **Real-browser login with Okta SSO** — complete verification in the browser when needed; valid sessions are saved in the app’s local cache
 - **Lists your enrolled courses** — read straight from the Moodle dashboard; pick by number or enter a course ID directly
 - **Deep scan** — drills into course sub-pages to find nested / embedded files that other tools miss
 - **Parallel downloads** — 24 threads by default (configurable via `config.toml` or `--workers`)
-- **Polished terminal UI** — progress bars with ETA, scan-result tables with file-type icons, a download report dashboard and result banners (built on Rich)
+- **Native desktop tool** — Connection home, bottom dock, flat and tactile appearances, multi-course queue, scan preview and failed-item retry; switching language or appearance preserves input, selection and background work. TUI and plain output remain available
 - **Incremental sync** — files already on disk are skipped; re-run anytime to fetch only what's new
 - **Atomic writes** — downloads go to a `.part` temp file, then rename; no corrupt half-downloads, ever
 - **Keyword and extension filters** — configure in `config.toml` to download only what you care about
 - **Auto-detects the course name** — files are saved into a matching folder
 - **Fully bilingual interface** (new in v2.1.0) — switch between Chinese and English with `--lang en` or one line of config
-- **Browser auto-detect** — tries Chrome → Edge → Firefox, or force one with `--browser`
+- **Browser auto-detect** — tries Edge → Chrome → Firefox, or select one with `--browser`
 - **Crash guard** — the console never closes silently on error; you always see what went wrong
 - **Windows one-click launcher** — double-click `启动下载器.bat` and go
 - **Privacy-first** — everything runs locally; the tool never handles your password, collects nothing and uploads nothing
 
 ### Install
+
+For the Windows portable edition, extract `dist/downloader-windows-x64.zip` and open `downloader/downloader.exe`, or run `downloader/moodle-dl.exe --help` in a terminal. Keep its `_internal` folder beside the executable. Python is not required; sign-in uses your installed browser.
+
+For the desktop source edition, run `python -m pip install -r requirements-gui.txt`, then `python -m moodle_scraper.gui --language en`. See [Desktop guide](docs/desktop.md) for local storage, task behaviour and packaging. The installation below is for command-line entry points.
+
+The app checks its saved Moodle session first and opens a browser sign-in window if it is missing or expired. Automatic mode tries Edge → Chrome → Firefox; an explicit selection uses only that browser. Complete any university sign-in or verification in the browser. The resulting session is saved locally for later connections.
 
 Requires **Python 3.11+**.
 
@@ -301,25 +300,34 @@ cd moodle-downloader
 pip install -r requirements.txt
 ```
 
-Dependencies: `requests`, `beautifulsoup4`, `selenium`, `rich`.
+Dependencies: `requests`, `beautifulsoup4`, `selenium`, `rich`, `textual`.
 
 You also need at least one WebDriver matching your browser:
 
 | Browser | Driver |
 | --- | --- |
-| Chrome | [chromedriver](https://chromedriver.chromium.org/) |
 | Edge | [msedgedriver](https://developer.microsoft.com/microsoft-edge/tools/webdriver/) |
+| Chrome | [chromedriver](https://chromedriver.chromium.org/) |
 | Firefox | [geckodriver](https://github.com/mozilla/geckodriver/releases) |
 
 ### Usage
 
 ```bash
+python -m moodle_scraper.gui       # native desktop workspace
+python main.py --gui              # desktop entry alias
 python main.py                    # login → list courses → pick & download
 python main.py 98120              # download course 98120 directly
 python main.py --browser chrome   # force a browser (chrome / edge / firefox)
 python main.py --lang en          # UI language (zh / en)
-python main.py --workers 8        # number of parallel download threads
+python main.py --workers 8        # 8 files at a time (compatible alias)
+python main.py --show-config      # inspect settings without sign-in
+python main.py 98120 --jobs standard --types pdf,ppt --all-names
+python -m moodle_scraper --courses 95383,98120 --output ./materials
+python main.py --tui              # force the full-screen interface
+python main.py --plain            # use the line-by-line interface
 ```
+
+See [CLI usage and preferences](docs/cli.md). Overrides apply only to this run and leave configuration files unchanged.
 
 On Windows you can also just double-click `启动下载器.bat`.
 
@@ -341,59 +349,33 @@ file_extensions = [".pdf", ".ppt", ".pptx"]  # extension whitelist (empty = acce
 language = "en"                           # UI language: "zh" or "en"
 
 [browser]
-# type = "chrome"                         # empty = auto-detect (chrome → edge → firefox)
+# browser = "chrome"                      # empty = auto-detect (edge → chrome → firefox)
 ```
 
 <a id="ai-revision-en"></a>
 
-### 🤖 AI agent revision (new in v2.2.0)
+<a id="ai-revision-en"></a>
+### Agent material access (MCP)
 
-Downloading is only step one. These commands turn the files on your disk into a **searchable knowledge base** that Claude Code, Claude Desktop and other AI agents can revise with you — all local, **no login required**.
-
-```bash
-python main.py --index                      # index local materials (defaults to cwd)
-python main.py --obsidian vault             # export an Obsidian vault
-python main.py --obsidian vault --copy-files  # also copy the source files in
-python main.py --notebook revision.ipynb --days 7   # build a revision notebook
-```
-
-**MCP server — the agent entry point**
+Downloader provides local source materials. Your external Agent handles study plans, explanation and quizzes. Local material access needs no Moodle sign-in.
 
 ```bash
-python -m moodle_scraper.mcp_server --root .
+python main.py --index   # index local course materials
 ```
 
-A standard [MCP](https://modelcontextprotocol.io) server (stdio / JSON-RPC, zero extra dependencies) that any MCP client can talk to. Register it with Claude Code:
+Manage default and associated course directories in the library, then copy the generated **Agent / MCP** configuration. The portable entry is `moodle-agent.exe --library <absolute-library.json>`; the source entry uses Python plus the absolute package path `moodle_scraper/mcp_entry.py`. Downloads publish a shared index version that an existing MCP process picks up on its next query. The single-root `--root` entry remains compatible. See the [Agent / MCP guide](docs/agent.md) for configuration and protocol limits.
 
-```bash
-claude mcp add moodle -- python -m moodle_scraper.mcp_server --root /path/to/materials
-```
-
-It exposes 5 tools:
-
-| Tool | What it does |
+| Tool | Purpose |
 | --- | --- |
-| `list_courses` | List local courses with material counts |
-| `search_materials` | Full-text search across your course files |
-| `get_material_text` | Pull the text of one material |
-| `course_overview` | Break a course down by week and type |
-| `revision_plan` | Split the material across an N-day plan with d-1/d-3/d-7 review slots |
+| `list_courses` | Local courses and material counts |
+| `search_materials` | Paged search over names and indexed text previews, with stable IDs and metadata |
+| `get_material_text` | Bounded original-text reads by ID or unambiguous indexed path |
+| `course_overview` | Paged course materials with inferred weeks and kinds |
+| `index_status` | Index status; `refresh=true` discovers new downloads |
 
-Once connected, just talk to your agent in plain language:
+Search pages are limited to 200 items; text segments to 16,000 characters. Follow `next_offset` for more content. Reads are limited to indexed supported files inside the configured root. PDF extraction uses optional `pypdf`; unavailable text is reported explicitly. Paths, machine fields and original text are preserved.
 
-```text
-I have a PHYS1231 exam next week — build me a 5-day revision plan
-What was covered in week 3? Quiz me on it using the lecture notes
-Find every material that mentions the second law of thermodynamics
-```
-
-The agent answers by calling those tools against **your real local files** — not from memory.
-
-**Obsidian vault**: one MOC per course, materials bucketed by week, and every note carrying YAML frontmatter (course / week / kind / tags), an embed of the source file, a blank "key points" section and a text summary — all wikilinked together.
-
-**Revision Skill**: the repo ships [`skills/moodle-revision/`](skills/moodle-revision/), which teaches a Skills-capable agent the whole loop: pick a course → review the overview → build a spaced-repetition plan → quiz you from the real material.
-
-> 💡 **Full-text search is an optional upgrade**: extracting text from PDFs needs `pip install pypdf` (lazily imported — without it everything still runs, search just falls back to filename matching). `.txt` / `.md` need nothing extra.
+The stdio server supports initialize-based MCP revisions from 2024-11-05 through 2025-11-25. It does not advertise the stateless 2026-07-28 revision.
 
 ### Tests
 
@@ -423,7 +405,7 @@ Issues and PRs are welcome. Before submitting:
 <details>
 <summary><b>My cookies expired — what do I do?</b></summary>
 
-Nothing. On every run the tool first probes whether your saved session is still valid; if it isn't, a browser window opens automatically for a one-time re-login, and the new session is reused afterwards.
+The tool checks its saved local session first, then opens the selected browser’s sign-in window when needed. Complete any university login or verification prompts in the browser; the resulting session is saved locally for later connections.
 </details>
 
 <details>
@@ -447,7 +429,7 @@ You log in inside a real browser window on your own machine — the tool never s
 <details>
 <summary><b>Do the AI features upload my materials to the cloud?</b></summary>
 
-Not by this tool. The MCP server runs entirely on your machine and hands data to whichever agent client *you* choose over stdio; the index, the Obsidian vault and the notebook are all written to local disk only.
+The MCP server runs locally and provides requested materials to the Agent client you choose over stdio. Its index stays on local disk.
 
 Worth being clear about: **when you ask a cloud AI (Claude, for instance) to read that content, the parts it reads do go to that provider** — that follows from the agent you picked, not from this tool. Point it at a local model if you want to stay fully offline.
 </details>
@@ -455,7 +437,7 @@ Worth being clear about: **when you ask a cloud AI (Claude, for instance) to rea
 <details>
 <summary><b>Can I use it without any AI?</b></summary>
 
-Absolutely. Downloading, scanning and filtering are completely independent — the AI layer is optional. Even `--obsidian` on its own is useful without ever connecting an agent.
+Yes. Downloading, scanning, filtering and local indexing work independently. Connecting an external Agent is optional.
 </details>
 
 ### License

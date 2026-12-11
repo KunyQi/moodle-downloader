@@ -21,18 +21,36 @@ classifiers = [
 dependencies = [
     "requests>=2.31.0",
     "beautifulsoup4>=4.12.0",
-    "selenium>=4.15.0",
+    "selenium>=4.26.0,<5",
     "rich>=13.7.0",
+    "textual>=6.12,<7.0",
+    "pypdf>=5,<7",
+    "olefile>=0.47,<1",
 ]
 
 [project.optional-dependencies]
+gui = [
+    "PySide6>=6.10,<7",
+    "tomlkit>=0.13,<1",
+]
 dev = [
     "pytest>=7.0",
 ]
 
 [project.scripts]
-moodle-dl = "moodle_scraper.__main__:main"
+moodle-dl = "moodle_scraper.cli:main"
+
+[project.gui-scripts]
+moodle-desktop = "moodle_scraper.gui.__main__:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+
+[tool.setuptools.packages.find]
+include = ["moodle_scraper", "moodle_scraper.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+moodle_scraper = ["*.tcss"]
+"moodle_scraper.gui" = ["qml/*.qml", "qml/qmldir", "assets/*.png", "assets/*.svg", "assets/*.ico", "assets/*.md", "assets/icons/*.svg"]

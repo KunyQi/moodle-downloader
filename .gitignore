@@ -20,6 +20,8 @@ moodle_cookies.json
 *_Materials/
 *_Moodle/
 ARTS1630-*/
+*_20??_T[123]_[0-9]*/
+.invalid-downloads/
 
 # ─── 学习产物（本地生成，不入库）────────────────────
 .moodle-index.json
@@ -43,3 +45,6 @@ desktop.ini
 # ─── 环境变量 ────────────────────────────────────────
 .env
 .env.local
+
+# CLI library manifest and course folder mappings
+.downloader/

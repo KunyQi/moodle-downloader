@@ -7,7 +7,7 @@ from moodle_scraper.http import FakeHttpClient, HttpResponse
 from moodle_scraper.scanner import Scanner, ScanError
 
 COURSE_URL = "https://moodle.telt.unsw.edu.au/course/view.php?id=95383"
-PAGE_REL = "/mod/page/view.php?id=99"  # 相对路径（Moodle HTML 中的实际格式）
+PAGE_REL = "https://moodle.telt.unsw.edu.au/mod/page/view.php?id=99"  # 相对路径（Moodle HTML 中的实际格式）
 PAGE_HTML = """<html><body>
     <a href="https://moodle.au/pluginfile.php/123/lecture_1.pdf">lecture_1</a>
     <a href="https://moodle.au/pluginfile.php/124/hidden_slides.pptx">hidden_slides</a>
@@ -197,3 +197,23 @@ class TestDiscoverCourses:
         scanner = Scanner(fake)
         courses = scanner.discover_courses(99000, 99004, max_workers=1)
         assert courses == []
+
+
+def test_relative_links_are_resolved_against_the_response_page() -> None:
+    class AbsoluteClient(FakeHttpClient):
+        def get(self, url: str, *, timeout: int = 30) -> HttpResponse:
+            assert url.startswith("https://"), url
+            return super().get(url, timeout=timeout)
+
+    client = AbsoluteClient()
+    page = "https://moodle.telt.unsw.edu.au/mod/page/view.php?id=99"
+    file_url = "https://moodle.telt.unsw.edu.au/pluginfile.php/123/lecture.pdf"
+    direct = "https://moodle.telt.unsw.edu.au/mod/resource/view.php?id=1"
+    client.add_response(COURSE_URL, HttpResponse(200, '\n'.join([
+        '<a href="../mod/resource/view.php?id=1">Direct lecture</a>',
+        '<a href="../mod/page/view.php?id=99">Child page</a>',
+    ]), COURSE_URL))
+    client.add_response(page, HttpResponse(200, '<a href="../../pluginfile.php/123/lecture.pdf">Notes</a>', page))
+    resources = Scanner(client).scan_course("95383")
+    assert [resource.url for resource in resources] == [direct, file_url]
+    assert client.request_log == [("GET", COURSE_URL), ("GET", page)]

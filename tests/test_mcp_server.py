@@ -1,706 +1,380 @@
-"""
-测试 mcp_server — 全部离线：协议层用手写的请求字典直打 handle_request，
-传输层用 io.StringIO 注入 stdin/stdout，不起进程、不碰网络。
-"""
+"""Offline MCP contracts: local materials, bounded reads and root isolation."""
 from __future__ import annotations
 
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
 
 import pytest
 
-from moodle_scraper import __version__, mcp_server
-from moodle_scraper.mcp_server import (
-    INTERNAL_ERROR,
-    INVALID_PARAMS,
-    METHOD_NOT_FOUND,
-    PROTOCOL_VERSION,
-    SERVER_NAME,
-    TOOLS,
-    _parse_argv,
-    empty_index,
-    handle_request,
-    load_server_index,
-    serve,
-)
-from moodle_scraper.study import notebook, planner
+from moodle_scraper import __version__, mcp_server as mcp
+from moodle_scraper.library import LibraryService
 from moodle_scraper.study.index import CourseIndex, Material, save_index
 
 
-# ─── 测试夹具 ───────────────────────────────────────────────
-
-def _material(
-    course: str,
-    rel_path: str,
-    *,
-    kind: str = "lecture",
-    week: int | None = None,
-    text: str = "",
-    size: int = 1024,
-    root: str = "/data",
-) -> Material:
-    """造一份内存里的 Material（路径不需要真实存在）"""
-    name = Path(rel_path).stem
-    return Material(
-        path=f"{root}/{course}/{rel_path}",
-        rel_path=rel_path,
-        name=name,
-        ext=Path(rel_path).suffix.lower(),
-        course=course,
-        size=size,
-        modified=1700000000.0,
-        kind=kind,
-        week=week,
-        text=text,
-    )
-
-
 @pytest.fixture()
-def index() -> CourseIndex:
-    """两门课、六份材料的内存索引"""
-    comp = [
-        _material("COMP1511", "Week1_Lecture.pdf", kind="lecture", week=1,
-                  text="pointers and memory"),
-        _material("COMP1511", "Week2_Lecture.pdf", kind="lecture", week=2),
-        _material("COMP1511", "Lab_03.txt", kind="lab", week=3,
-                  text="this lab covers quantum tunnelling"),
-        _material("COMP1511", "notes/cheatsheet.md", kind="notes", text="revision notes"),
-    ]
-    phys = [
-        _material("PHYS1231", "Assignment_1.pdf", kind="assignment", week=4),
-        _material("PHYS1231", "quantum.txt", kind="other", text="", size=10),
-    ]
-    return CourseIndex(
-        root="/data",
-        generated_at="2026-07-28T00:00:00+00:00",
-        courses={"COMP1511": comp, "PHYS1231": phys},
-    )
+def index(tmp_path: Path) -> CourseIndex:
+    for name, text in {
+        "COMP1511/Week1_Lecture.txt": "pointers and memory\n" + "alpha beta gamma\n" * 40,
+        "COMP1511/Week2_Lecture.txt": "linked lists",
+        "COMP1511/Lab_03.txt": "this lab covers quantum tunnelling",
+        "COMP1511/notes/cheatsheet.md": "original 中文 notes",
+        "PHYS1231/Assignment_1.txt": "wave equation",
+        "PHYS1231/quantum.txt": "quantum mechanics",
+    }.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    result = mcp.load_server_index(root=tmp_path)
+    next(item for item in result.all_materials() if item.rel_path == "Lab_03.txt").week = 3
+    return result
 
 
-def _call(index: CourseIndex, tool: str, arguments: dict | None = None, req_id: int = 1) -> dict:
-    """发一条 tools/call 请求"""
-    params: dict = {"name": tool}
+def call(index: CourseIndex, tool: str, arguments: object = None) -> dict:
+    params = {"name": tool}
     if arguments is not None:
         params["arguments"] = arguments
-    response = handle_request(
-        {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": params},
-        index,
-    )
-    assert response is not None
-    return response
+    result = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}, index)
+    assert result is not None
+    return result
 
 
-def _text(response: dict) -> str:
-    """从工具响应里取出正文文本"""
-    content = response["result"]["content"]
-    assert isinstance(content, list) and content
-    assert content[0]["type"] == "text"
-    return content[0]["text"]
+def data(response: dict) -> dict:
+    assert response["result"]["content"][0]["type"] == "text"
+    return response["result"]["structuredContent"]
 
 
-# ─── initialize / ping / 通知 ───────────────────────────────
-
-def test_initialize_returns_handshake(index: CourseIndex) -> None:
-    response = handle_request(
-        {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}, index
-    )
-
-    assert response is not None
-    assert response["jsonrpc"] == "2.0"
-    assert response["id"] == 0
-    result = response["result"]
-    assert result["protocolVersion"] == PROTOCOL_VERSION == "2024-11-05"
-    assert result["serverInfo"] == {"name": SERVER_NAME, "version": __version__}
-    assert result["capabilities"]["tools"] == {}
+def serve_messages(messages: list[object], **options: object) -> list[dict]:
+    output = io.StringIO()
+    mcp.serve(stdin=io.StringIO("\n".join(json.dumps(item, ensure_ascii=False) for item in messages) + "\n"), stdout=output, **options)
+    assert output.getvalue().isascii()
+    return [json.loads(line) for line in output.getvalue().splitlines()]
 
 
-def test_initialize_without_params(index: CourseIndex) -> None:
-    response = handle_request({"jsonrpc": "2.0", "id": 7, "method": "initialize"}, index)
-
-    assert response is not None
-    assert response["result"]["serverInfo"]["name"] == "moodle-downloader"
-
-
-def test_ping_returns_empty_result(index: CourseIndex) -> None:
-    response = handle_request({"jsonrpc": "2.0", "id": 2, "method": "ping"}, index)
-
-    assert response == {"jsonrpc": "2.0", "id": 2, "result": {}}
+@pytest.mark.parametrize("version", mcp.SUPPORTED_PROTOCOL_VERSIONS)
+def test_initialize_negotiates_supported_legacy_versions(index: CourseIndex, version: str) -> None:
+    result = mcp.handle_request({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": version}}, index)
+    assert result["id"] == 0
+    assert result["result"]["protocolVersion"] == version
+    assert result["result"]["serverInfo"] == {"name": mcp.SERVER_NAME, "version": __version__}
+    assert result["result"]["capabilities"] == {"tools": {}}
 
 
-def test_initialized_notification_returns_none(index: CourseIndex) -> None:
-    assert handle_request(
-        {"jsonrpc": "2.0", "method": "notifications/initialized"}, index
-    ) is None
+def test_initialize_reports_supported_version_instead_of_claiming_future_compatibility(index: CourseIndex) -> None:
+    result = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2099-01-01"}}, index)
+    assert result["result"]["protocolVersion"] == mcp.PROTOCOL_VERSION
+    assert mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, index)["result"]["protocolVersion"] == mcp.PROTOCOL_VERSION
 
 
-def test_request_without_id_is_a_notification(index: CourseIndex) -> None:
-    assert handle_request({"jsonrpc": "2.0", "method": "tools/list"}, index) is None
-
-
-# ─── tools/list ─────────────────────────────────────────────
-
-def test_tools_list_shape(index: CourseIndex) -> None:
-    response = handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, index)
-
-    assert response is not None
-    tools = response["result"]["tools"]
-    assert isinstance(tools, list)
-    names = [tool["name"] for tool in tools]
-    assert names == [
-        "list_courses",
-        "search_materials",
-        "get_material_text",
-        "course_overview",
-        "revision_plan",
-    ]
-
+def test_five_material_tools_have_strict_schemas_and_no_planner_dependency(index: CourseIndex) -> None:
+    result = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, index)
+    tools = result["result"]["tools"]
+    assert [tool["name"] for tool in tools] == ["list_courses", "search_materials", "get_material_text", "course_overview", "index_status"]
+    assert {tool["name"] for tool in tools} == set(mcp._TOOL_HANDLERS)
+    assert not hasattr(mcp, "build_plan") and not hasattr(mcp, "revision_sort_key")
+    assert call(index, "revision_plan")["error"]["code"] == mcp.INVALID_PARAMS
     for tool in tools:
-        assert tool["description"].strip()
-        schema = tool["inputSchema"]
-        assert schema["type"] == "object"
-        assert isinstance(schema["properties"], dict)
-        assert isinstance(schema["required"], list)
-        for key in schema["required"]:
-            assert key in schema["properties"]
-
-    by_name = {tool["name"]: tool for tool in tools}
-    assert by_name["search_materials"]["inputSchema"]["required"] == ["query"]
-    assert by_name["get_material_text"]["inputSchema"]["required"] == ["path"]
-    assert by_name["course_overview"]["inputSchema"]["required"] == ["course"]
-    assert by_name["revision_plan"]["inputSchema"]["required"] == ["course"]
-
-
-def test_tools_list_result_is_a_copy(index: CourseIndex) -> None:
-    """返回的是深拷贝，客户端改不动模块级定义"""
-    response = handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}, index)
-
-    assert response is not None
-    response["result"]["tools"][0]["name"] = "hacked"
-    assert TOOLS[0]["name"] == "list_courses"
-
-
-def test_tools_list_is_json_serialisable(index: CourseIndex) -> None:
-    response = handle_request({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}, index)
-
-    assert response is not None
-    json.dumps(response)
-
-
-# ─── list_courses ───────────────────────────────────────────
-
-def test_list_courses_happy_path(index: CourseIndex) -> None:
-    text = _text(_call(index, "list_courses", {}))
-
-    assert "COMP1511" in text
-    assert "PHYS1231" in text
-    assert "4 material(s)" in text
-    assert "lecture 2" in text
-    assert "weeks: 1-3" in text
-
-
-def test_list_courses_without_arguments_key(index: CourseIndex) -> None:
-    text = _text(_call(index, "list_courses"))
-
-    assert "COMP1511" in text
-
-
-def test_list_courses_on_empty_index() -> None:
-    text = _text(_call(empty_index("/nowhere"), "list_courses", {}))
-
-    assert "No courses indexed" in text
-
-
-# ─── search_materials ───────────────────────────────────────
-
-def test_search_materials_finds_by_name(index: CourseIndex) -> None:
-    text = _text(_call(index, "search_materials", {"query": "Lab_03"}))
-
-    assert "Lab_03.txt" in text
-    assert "1 result(s)" in text
-    assert "path:" in text
-
-
-def test_search_materials_finds_by_extracted_text(index: CourseIndex) -> None:
-    text = _text(_call(index, "search_materials", {"query": "tunnelling"}))
-
-    assert "Lab_03.txt" in text
-
-
-def test_search_materials_course_filter(index: CourseIndex) -> None:
-    text = _text(_call(index, "search_materials", {"query": "quantum", "course": "PHYS1231"}))
-
-    assert "quantum.txt" in text
-    assert "Lab_03.txt" not in text
-
-
-def test_search_materials_limit_is_respected(index: CourseIndex) -> None:
-    text = _text(_call(index, "search_materials", {"query": "week", "limit": 1}))
-
-    assert "1 result(s)" in text
-
-
-def test_search_materials_no_hits(index: CourseIndex) -> None:
-    response = _call(index, "search_materials", {"query": "thermodynamics"})
-
-    assert "No material matched" in _text(response)
-    assert "isError" not in response["result"]
-
-
-def test_search_materials_unknown_course_is_tool_error(index: CourseIndex) -> None:
-    response = _call(index, "search_materials", {"query": "x", "course": "MATH1131"})
-
-    assert response["result"]["isError"] is True
-    assert "COMP1511" in _text(response)
-
-
-def test_search_materials_missing_query(index: CourseIndex) -> None:
-    response = _call(index, "search_materials", {})
-
-    assert response["error"]["code"] == INVALID_PARAMS
-    assert "query" in response["error"]["message"]
-
-
-def test_search_materials_wrong_query_type(index: CourseIndex) -> None:
-    response = _call(index, "search_materials", {"query": 42})
-
-    assert response["error"]["code"] == INVALID_PARAMS
-
-
-def test_search_materials_bad_limit_type(index: CourseIndex) -> None:
-    response = _call(index, "search_materials", {"query": "week", "limit": "many"})
-
-    assert response["error"]["code"] == INVALID_PARAMS
-
-
-# ─── get_material_text ──────────────────────────────────────
-
-def test_get_material_text_by_absolute_path(index: CourseIndex) -> None:
-    text = _text(_call(index, "get_material_text", {"path": "/data/COMP1511/Lab_03.txt"}))
-
-    assert "this lab covers quantum tunnelling" in text
-    assert "--- text ---" in text
-
-
-def test_get_material_text_by_relative_path(index: CourseIndex) -> None:
-    text = _text(_call(index, "get_material_text", {"path": "notes/cheatsheet.md"}))
-
-    assert "revision notes" in text
-
-
-def test_get_material_text_by_file_name(index: CourseIndex) -> None:
-    text = _text(_call(index, "get_material_text", {"path": "Lab_03.txt"}))
-
-    assert "quantum tunnelling" in text
-
-
-def test_get_material_text_when_unavailable(index: CourseIndex) -> None:
-    """索引里没正文、磁盘上也没文件 → 明确说明而不是空结果"""
-    response = _call(index, "get_material_text", {"path": "Week2_Lecture.pdf"})
-
-    text = _text(response)
-    assert "No text available" in text
-    assert "pypdf" in text
-    assert "isError" not in response["result"]
-
-
-def test_get_material_text_falls_back_to_disk(tmp_path: Path) -> None:
-    """索引里 text 为空，但文件还在磁盘上 → 现场读出来"""
-    real = tmp_path / "COMP1511" / "reading.md"
-    real.parent.mkdir(parents=True)
-    real.write_text("chapter one: recursion", encoding="utf-8")
-
-    material = Material(
-        path=str(real), rel_path="reading.md", name="reading", ext=".md",
-        course="COMP1511", size=real.stat().st_size, modified=0.0,
-        kind="notes", week=None, text="",
-    )
-    idx = CourseIndex(root=str(tmp_path), generated_at="", courses={"COMP1511": [material]})
-
-    text = _text(_call(idx, "get_material_text", {"path": "reading.md"}))
-
-    assert "chapter one: recursion" in text
-
-
-def test_get_material_text_unknown_path(index: CourseIndex) -> None:
-    response = _call(index, "get_material_text", {"path": "nope.pdf"})
-
-    assert response["result"]["isError"] is True
-    assert "No indexed material matches" in _text(response)
-
-
-def test_get_material_text_missing_path(index: CourseIndex) -> None:
-    response = _call(index, "get_material_text", {})
-
-    assert response["error"]["code"] == INVALID_PARAMS
-
-
-def test_get_material_text_empty_path(index: CourseIndex) -> None:
-    response = _call(index, "get_material_text", {"path": "   "})
-
-    assert response["error"]["code"] == INVALID_PARAMS
-
-
-# ─── course_overview ────────────────────────────────────────
-
-def test_course_overview_groups_by_week(index: CourseIndex) -> None:
-    text = _text(_call(index, "course_overview", {"course": "COMP1511"}))
-
-    assert text.startswith("COMP1511 — 4 material(s)")
-    assert "Week 1" in text
-    assert "Week 3" in text
-    assert "No week detected" in text
-    assert "[lab] COMP1511 / Lab_03.txt" in text
-    # 有周次的排在无周次的前面
-    assert text.index("Week 1") < text.index("No week detected")
-
-
-def test_course_overview_is_case_insensitive(index: CourseIndex) -> None:
-    text = _text(_call(index, "course_overview", {"course": "comp1511"}))
-
-    assert "COMP1511" in text
-
-
-def test_course_overview_partial_match(index: CourseIndex) -> None:
-    text = _text(_call(index, "course_overview", {"course": "PHYS"}))
-
-    assert "PHYS1231" in text
-
-
-def test_course_overview_unknown_course(index: CourseIndex) -> None:
-    response = _call(index, "course_overview", {"course": "MATH1131"})
-
-    assert response["result"]["isError"] is True
-    assert "Unknown course" in _text(response)
-
-
-def test_course_overview_missing_course(index: CourseIndex) -> None:
-    response = _call(index, "course_overview", {})
-
-    assert response["error"]["code"] == INVALID_PARAMS
-
-
-# ─── revision_plan ──────────────────────────────────────────
-
-def test_revision_plan_default_days(index: CourseIndex) -> None:
-    text = _text(_call(index, "revision_plan", {"course": "COMP1511"}))
-
-    assert "over 7 day(s)" in text
-    assert "## Day 1" in text
-    assert "## Day 7" in text
-    # 材料比天数少 → 后面的天没有新材料，但仍有间隔重复的回顾任务
-    assert "no new material — review only" in text
-    assert "### Review" in text
-
-
-def test_revision_plan_custom_days_covers_every_material(index: CourseIndex) -> None:
-    text = _text(_call(index, "revision_plan", {"course": "COMP1511", "days": 2}))
-
-    assert "over 2 day(s)" in text
-    assert "## Day 3" not in text
-    for rel in ("Week1_Lecture.pdf", "Week2_Lecture.pdf", "Lab_03.txt", "notes/cheatsheet.md"):
-        assert rel in text
-
-
-def test_revision_plan_orders_by_week(index: CourseIndex) -> None:
-    text = _text(_call(index, "revision_plan", {"course": "COMP1511", "days": 1}))
-
-    assert text.index("Week1_Lecture.pdf") < text.index("Lab_03.txt")
-    # 无周次的材料排到最后
-    assert text.index("Lab_03.txt") < text.index("cheatsheet.md")
-
-
-def test_revision_plan_accepts_numeric_string_days(index: CourseIndex) -> None:
-    text = _text(_call(index, "revision_plan", {"course": "COMP1511", "days": "3"}))
-
-    assert "over 3 day(s)" in text
-
-
-def test_revision_plan_rejects_zero_days(index: CourseIndex) -> None:
-    response = _call(index, "revision_plan", {"course": "COMP1511", "days": 0})
-
-    assert response["error"]["code"] == INVALID_PARAMS
-
-
-def test_revision_plan_rejects_absurd_days(index: CourseIndex) -> None:
-    response = _call(index, "revision_plan", {"course": "COMP1511", "days": 500})
-
-    assert response["error"]["code"] == INVALID_PARAMS
-
-
-def test_revision_plan_unknown_course(index: CourseIndex) -> None:
-    response = _call(index, "revision_plan", {"course": "MATH1131"})
-
-    assert response["result"]["isError"] is True
-
-
-# ─── 协议错误 ───────────────────────────────────────────────
-
-def test_unknown_method(index: CourseIndex) -> None:
-    response = handle_request(
-        {"jsonrpc": "2.0", "id": 9, "method": "resources/list"}, index
-    )
-
-    assert response is not None
-    assert response["id"] == 9
-    assert response["error"]["code"] == METHOD_NOT_FOUND
-    assert "resources/list" in response["error"]["message"]
-
-
-def test_unknown_tool(index: CourseIndex) -> None:
-    response = _call(index, "delete_everything", {})
-
-    assert response["error"]["code"] == INVALID_PARAMS
-    assert "Unknown tool" in response["error"]["message"]
-
-
-def test_tools_call_without_name(index: CourseIndex) -> None:
-    response = handle_request(
-        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {}}, index
-    )
-
-    assert response is not None
-    assert response["error"]["code"] == INVALID_PARAMS
-
-
-def test_tools_call_with_non_object_arguments(index: CourseIndex) -> None:
-    response = handle_request(
-        {"jsonrpc": "2.0", "id": 11, "method": "tools/call",
-         "params": {"name": "list_courses", "arguments": "oops"}},
-        index,
-    )
-
-    assert response is not None
-    assert response["error"]["code"] == INVALID_PARAMS
-
-
-def test_non_object_params(index: CourseIndex) -> None:
-    response = handle_request(
-        {"jsonrpc": "2.0", "id": 12, "method": "tools/list", "params": [1, 2]}, index
-    )
-
-    assert response is not None
-    assert response["error"]["code"] == INVALID_PARAMS
-
-
-def test_missing_method_with_id(index: CourseIndex) -> None:
-    response = handle_request({"jsonrpc": "2.0", "id": 13}, index)
-
-    assert response is not None
-    assert response["error"]["code"] < 0
-
-
-def test_non_dict_request(index: CourseIndex) -> None:
-    response = handle_request(["not", "a", "request"], index)  # type: ignore[arg-type]
-
-    assert response is not None
-    assert "error" in response
-
-
-def test_internal_error_is_reported_not_raised(index: CourseIndex, monkeypatch) -> None:
-    """工具内部炸了 → -32603，而不是异常逃出 handle_request"""
-    def boom(arguments: dict, idx: CourseIndex) -> dict:
-        raise RuntimeError("kaboom")
-
-    monkeypatch.setitem(mcp_server._TOOL_HANDLERS, "list_courses", boom)
-    response = _call(index, "list_courses", {})
-
-    assert response["error"]["code"] == INTERNAL_ERROR
-    assert "kaboom" in response["error"]["message"]
-
-
-# ─── serve() 端到端 ─────────────────────────────────────────
-
-def _run_serve(lines: list[str], **kwargs) -> list[dict]:
-    """把若干行喂给 serve()，收集输出的 JSON 消息"""
-    stdin = io.StringIO("\n".join(lines) + "\n")
-    stdout = io.StringIO()
-    serve(stdin=stdin, stdout=stdout, **kwargs)
-    return [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
-
-
-def test_serve_end_to_end(tmp_path: Path, index: CourseIndex) -> None:
-    index_file = tmp_path / "index.json"
-    save_index(index, index_file)
-
-    messages = _run_serve(
-        [
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
-            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                        "params": {"name": "list_courses", "arguments": {}}}),
-        ],
-        index_path=index_file,
-    )
-
-    # 通知不回包 → 只有 3 条响应
-    assert [m["id"] for m in messages] == [1, 2, 3]
-    assert messages[0]["result"]["protocolVersion"] == PROTOCOL_VERSION
-    assert len(messages[1]["result"]["tools"]) == 5
-    assert "COMP1511" in messages[2]["result"]["content"][0]["text"]
-
-
-def test_serve_skips_malformed_and_blank_lines(tmp_path: Path, index: CourseIndex) -> None:
-    index_file = tmp_path / "index.json"
-    save_index(index, index_file)
-
-    messages = _run_serve(
-        [
-            "{not json at all",
-            "",
-            "   ",
-            "[1, 2, 3]",
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
-            "}}}",
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
-        ],
-        index_path=index_file,
-    )
-
-    assert [m["id"] for m in messages] == [1, 2]
-    assert all(m["result"] == {} for m in messages)
-
-
-def test_serve_output_is_one_json_object_per_line(tmp_path: Path, index: CourseIndex) -> None:
-    index_file = tmp_path / "index.json"
-    save_index(index, index_file)
-
-    stdin = io.StringIO(
-        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
-    )
-    stdout = io.StringIO()
-    serve(index_path=index_file, stdin=stdin, stdout=stdout)
-
-    raw = stdout.getvalue()
-    assert raw.endswith("\n")
-    assert len(raw.strip().splitlines()) == 1
-    assert raw.isascii()  # 全 ASCII 转义，任何终端编码都写得出去
-
-
-def test_serve_builds_index_from_root(tmp_path: Path) -> None:
-    course = tmp_path / "MATH1131"
+        assert tool["inputSchema"]["additionalProperties"] is False
+        assert tool["annotations"]["readOnlyHint"] is True
+    tools[0]["name"] = "changed"
+    assert mcp.TOOLS[0]["name"] == "list_courses"
+
+
+def test_course_listing_has_counts_and_index_status(index: CourseIndex) -> None:
+    result = data(call(index, "list_courses"))
+    assert [item["name"] for item in result["courses"]] == ["COMP1511", "PHYS1231"]
+    assert result["courses"][0]["materials"] == 4
+    assert result["index"]["materials"] == 6 and result["index"]["root_available"]
+
+
+def test_empty_root_returns_an_explicit_empty_result(tmp_path: Path) -> None:
+    result = data(call(mcp.empty_index(tmp_path), "list_courses"))
+    assert result["courses"] == [] and result["index"]["materials"] == 0
+
+
+def test_search_matches_indexed_text_and_returns_complete_metadata(index: CourseIndex) -> None:
+    response = call(index, "search_materials", {"query": "tunnelling"})
+    result = data(response)
+    assert result["total"] == 1 and result["next_offset"] is None
+    item = result["materials"][0]
+    assert item["course"] == "COMP1511" and item["kind"] == "lab" and item["week"] == 3
+    assert item["ext"] == ".txt" and item["size"] > 0 and item["modified"] > 0 and item["modified_at"]
+    assert item["id"].startswith("mat_") and item["path"] == str(Path(index.root) / "COMP1511/Lab_03.txt")
+    assert item["relative_path"] == "COMP1511/Lab_03.txt" and "tunnelling" in item["snippet"]
+
+
+def test_search_pages_and_course_filter_are_stable(index: CourseIndex) -> None:
+    first = data(call(index, "search_materials", {"query": "COMP", "limit": 2}))
+    second = data(call(index, "search_materials", {"query": "COMP", "limit": 2, "offset": first["next_offset"]}))
+    assert first["total"] == 4 and len(second["materials"]) == 2 and second["next_offset"] is None
+    assert not ({item["id"] for item in first["materials"]} & {item["id"] for item in second["materials"]})
+    scoped = data(call(index, "search_materials", {"query": "quantum", "course": "PHYS"}))
+    assert scoped["total"] == 1 and scoped["materials"][0]["course"] == "PHYS1231"
+
+
+def test_text_read_supports_ids_paths_and_bounded_continuations(index: CourseIndex) -> None:
+    material = data(call(index, "search_materials", {"query": "Week1"}))["materials"][0]
+    first = data(call(index, "get_material_text", {"id": material["id"], "length": 8}))
+    second = data(call(index, "get_material_text", {"id": material["id"], "offset": first["next_offset"], "length": 8}))
+    assert first["text"] + second["text"] == "pointers and mem"
+    assert first["truncated"] and first["length"] == 8
+    for path in (material["path"], material["relative_path"], material["course_relative_path"], "Week1_Lecture.txt"):
+        assert data(call(index, "get_material_text", {"path": path, "length": 8}))["text"] == "pointers"
+    end = data(call(index, "get_material_text", {"id": material["id"], "offset": 9000}))
+    assert end["text"] == "" and end["next_offset"] is None and not end["truncated"]
+
+
+def test_text_read_uses_current_file_not_a_stale_cached_preview(index: CourseIndex) -> None:
+    material = data(call(index, "search_materials", {"query": "Lab_03"}))["materials"][0]
+    Path(material["path"]).write_text("new original content 中文", encoding="utf-8")
+    result = data(call(index, "get_material_text", {"id": material["id"]}))
+    assert result["text"] == "new original content 中文" and result["material"]["index_stale"]
+    assert result["material"]["id"] == material["id"]
+
+
+def test_ambiguous_file_name_requires_an_id(index: CourseIndex) -> None:
+    root = Path(index.root)
+    for course in ("COMP1511", "PHYS1231"):
+        (root / course / "same.txt").write_text(course, encoding="utf-8")
+    assert data(call(index, "index_status", {"refresh": True}))["refreshed"]
+    response = call(index, "get_material_text", {"path": "same.txt"})
+    assert response["result"]["isError"] and data(response)["error"] == "ambiguous_material"
+    material = data(call(index, "search_materials", {"query": "same", "course": "PHYS1231"}))["materials"][0]
+    assert data(call(index, "get_material_text", {"id": material["id"]}))["text"] == "PHYS1231"
+
+
+@pytest.mark.parametrize("path", ["../secret.txt", "COMP1511/../../secret.txt", "file:///etc/passwd", "https://example.com/file.txt", "C:\\outside\\secret.txt"])
+def test_nonindexed_or_traversal_paths_are_never_read(index: CourseIndex, path: str) -> None:
+    response = call(index, "get_material_text", {"path": path})
+    assert response["result"]["isError"] and data(response)["error"] == "material_not_found"
+
+
+def test_index_cannot_authorize_an_outside_file_or_cached_secret(index: CourseIndex, tmp_path: Path) -> None:
+    outside = tmp_path.parent / (tmp_path.name + "-outside.txt")
+    outside.write_text("outside sensitive text", encoding="utf-8")
+    sample = index.all_materials()[0]
+    evil = replace(sample, path=str(outside), rel_path="../outside.txt", text="outside sensitive text", name="outside")
+    index.courses["escape"] = [evil]
+    assert data(call(index, "search_materials", {"query": "sensitive"}))["total"] == 0
+    response = call(index, "get_material_text", {"path": str(outside)})
+    assert response["result"]["isError"] and "outside sensitive text" not in json.dumps(response)
+
+
+def test_symlinks_outside_root_are_not_indexed_or_extracted(index: CourseIndex, tmp_path: Path) -> None:
+    outside = tmp_path.parent / (tmp_path.name + "-linked.txt")
+    outside.write_text("not authorized", encoding="utf-8")
+    link = tmp_path / "COMP1511/linked.txt"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("This Windows account cannot create symlinks")
+    assert data(call(index, "index_status", {"refresh": True}))["refreshed"]
+    assert data(call(index, "search_materials", {"query": "linked"}))["total"] == 0
+
+
+def test_refresh_detects_new_downloads_and_preserves_ids(index: CourseIndex) -> None:
+    original = data(call(index, "search_materials", {"query": "Week1"}))["materials"][0]["id"]
+    (Path(index.root) / "COMP1511/New_Week4.txt").write_text("fresh download", encoding="utf-8")
+    assert data(call(index, "search_materials", {"query": "fresh"}))["total"] == 0
+    status = data(call(index, "index_status", {"refresh": True}))
+    assert status["refreshed"] and status["materials"] == 7
+    assert data(call(index, "search_materials", {"query": "fresh"}))["total"] == 1
+    assert data(call(index, "search_materials", {"query": "Week1"}))["materials"][0]["id"] == original
+
+
+def test_failed_refresh_retains_the_previous_index(index: CourseIndex, monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = index.to_dict()
+    monkeypatch.setattr(mcp, "_scan", lambda _root: (_ for _ in ()).throw(OSError("cannot scan")))
+    result = call(index, "index_status", {"refresh": True})
+    assert result["result"]["isError"] and data(result)["error"] == "refresh_failed"
+    assert index.to_dict() == snapshot
+
+
+def test_course_overview_is_paged_material_data_without_a_schedule(index: CourseIndex) -> None:
+    result = data(call(index, "course_overview", {"course": "comp", "limit": 2}))
+    assert result["total"] == 4 and len(result["materials"]) == 2 and result["next_offset"] == 2
+    assert result["weeks"] == [1, 2, 3] and "days" not in result
+    assert call(index, "course_overview", {"course": "unknown"})["result"]["isError"]
+
+
+@pytest.mark.parametrize("tool,arguments", [
+    ("search_materials", {}), ("search_materials", {"query": 2}),
+    ("search_materials", {"query": "week", "limit": True}), ("search_materials", {"query": "week", "limit": 201}),
+    ("search_materials", {"query": "week", "offset": -1}), ("get_material_text", {}),
+    ("get_material_text", {"path": "Lab_03.txt", "length": 16001}),
+    ("get_material_text", {"path": "Lab_03.txt", "offset": 1000001}),
+    ("index_status", {"refresh": "true"}), ("list_courses", {"arbitrary": 1}),
+])
+def test_argument_contracts_are_enforced(index: CourseIndex, tool: str, arguments: dict) -> None:
+    assert call(index, tool, arguments)["error"]["code"] == mcp.INVALID_PARAMS
+
+
+def test_text_file_size_is_bounded(index: CourseIndex, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mcp, "MAX_MATERIAL_BYTES", 1)
+    result = call(index, "get_material_text", {"path": "Lab_03.txt"})
+    assert result["result"]["isError"] and data(result)["error"] == "material_too_large"
+
+
+def test_text_read_ceiling_does_not_return_an_unusable_continuation(index: CourseIndex, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mcp, "MAX_READ_CHARS", 12)
+    first = data(call(index, "get_material_text", {"path": "Week1_Lecture.txt", "length": 8}))
+    final = data(call(index, "get_material_text", {"path": "Week1_Lecture.txt", "offset": first["next_offset"], "length": 8}))
+    assert first["next_offset"] == 8 and final["length"] == 4
+    assert final["truncated"] and final["read_limit_reached"] and final["next_offset"] is None
+
+
+def test_unknown_absolute_input_is_not_resolved_or_read(index: CourseIndex, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = "\\\\untrusted.invalid\\share\\secret.txt"
+    original = Path.resolve
+    def guarded(path: Path, *args: object, **kwargs: object) -> Path:
+        assert str(path) != str(Path(target)), "Do not resolve arbitrary user-supplied UNC paths"
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "resolve", guarded)
+    result = call(index, "get_material_text", {"path": target})
+    assert result["result"]["isError"] and data(result)["error"] == "material_not_found"
+
+
+def test_missing_indexed_file_returns_a_tool_error(index: CourseIndex) -> None:
+    Path(index.root, "COMP1511/Lab_03.txt").unlink()
+    result = call(index, "get_material_text", {"path": "Lab_03.txt"})
+    assert result["result"]["isError"] and data(result)["error"] == "material_unavailable"
+
+
+def test_explicit_root_cannot_be_overridden_by_an_index_file(index: CourseIndex, tmp_path: Path) -> None:
+    file = tmp_path / "saved.json"
+    save_index(index, file)
+    allowed = tmp_path / "different"
+    allowed.mkdir()
+    loaded = mcp.load_server_index(file, allowed)
+    assert loaded.root == str(allowed) and loaded.all_materials() == []
+
+
+def test_stdio_keeps_notifications_silent_and_recovers_after_parse_errors(index: CourseIndex, tmp_path: Path) -> None:
+    file = tmp_path / "index.json"
+    save_index(index, file)
+    output = io.StringIO()
+    incoming = io.StringIO('{not json}\n' + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + '\n[]\n' +
+                           json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}) + '\n')
+    mcp.serve(index_path=file, stdin=incoming, stdout=output)
+    result = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert result[0]["error"]["code"] == mcp.PARSE_ERROR
+    assert result[1]["error"]["code"] == mcp.INVALID_REQUEST
+    assert result[2]["id"] == 3 and len(result[2]["result"]["tools"]) == 5
+    assert output.getvalue().isascii()
+
+
+def test_internal_exception_is_a_protocol_error_without_debug_output(index: CourseIndex, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(_arguments: dict, _index: CourseIndex) -> dict:
+        raise RuntimeError("private implementation detail")
+    monkeypatch.setitem(mcp._TOOL_HANDLERS, "list_courses", fail)
+    result = call(index, "list_courses")
+    assert result["error"]["code"] == mcp.INTERNAL_ERROR
+    assert "private implementation detail" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("message", [{}, [], {"jsonrpc": "1.0", "id": 1, "method": "ping"},
+                                      {"jsonrpc": "2.0", "id": True, "method": "ping"}])
+def test_invalid_jsonrpc_requests_receive_standard_errors(index: CourseIndex, message: object) -> None:
+    assert mcp.handle_request(message, index)["error"]["code"] == mcp.INVALID_REQUEST
+
+
+def test_unknown_method_and_nonobject_tool_arguments(index: CourseIndex) -> None:
+    assert mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}, index)["error"]["code"] == mcp.METHOD_NOT_FOUND
+    assert call(index, "list_courses", "invalid")["error"]["code"] == mcp.INVALID_PARAMS
+    assert mcp.handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"}, index) is None
+
+
+def test_cli_arguments_remain_compatible() -> None:
+    assert mcp._parse_argv([]) == (None, None)
+    assert mcp._parse_argv(["--root", "downloads"]) == (None, "downloads")
+    assert mcp._parse_argv(["--index", "a.json", "--root", "b"]) == ("a.json", "b")
+    assert mcp._parse_library_arg(["--library", "C:/app/library.json"]) == "C:/app/library.json"
+    assert mcp._parse_library_arg(["--root", "downloads"]) is None
+
+
+def test_existing_mcp_reader_sees_new_shared_version_on_its_next_query(tmp_path: Path) -> None:
+    root = tmp_path / "materials"
+    root.mkdir()
+    writer = LibraryService(tmp_path / "app/library.json", default_root=root)
+    writer.refresh()
+    reader = LibraryService(writer.manifest_path)
+    original = reader.get_index()
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_courses"}}
+    assert data(mcp.handle_request(request, original, reader))["courses"] == []
+    (root / "Course").mkdir()
+    (root / "Course/New_Week2.txt").write_text("new original content", encoding="utf-8")
+    published = writer.refresh()
+    result = data(mcp.handle_request(request, original, reader))
+    assert result["courses"][0]["name"] == "Course"
+    assert result["index"]["revision"] == published.revision
+
+
+def test_shared_manifest_includes_explicit_associations_but_not_siblings(tmp_path: Path) -> None:
+    root, course = tmp_path / "downloads", tmp_path / "associated"
+    root.mkdir()
     course.mkdir()
-    (course / "Week1_Lecture.txt").write_text("limits", encoding="utf-8")
-
-    messages = _run_serve(
-        [json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                     "params": {"name": "list_courses", "arguments": {}}})],
-        root=tmp_path,
-    )
-
-    assert "MATH1131" in messages[0]["result"]["content"][0]["text"]
-
-
-def test_serve_with_broken_index_file_falls_back_to_root(tmp_path: Path) -> None:
-    broken = tmp_path / "broken.json"
-    broken.write_text("{{{", encoding="utf-8")
-    course = tmp_path / "MATH1131"
-    course.mkdir()
-    (course / "Week1_Lecture.txt").write_text("limits", encoding="utf-8")
-
-    messages = _run_serve(
-        [json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                     "params": {"name": "list_courses", "arguments": {}}})],
-        index_path=broken,
-        root=tmp_path,
-    )
-
-    assert "MATH1131" in messages[0]["result"]["content"][0]["text"]
+    (course / "Week1.txt").write_text("shared associated material", encoding="utf-8")
+    sibling = tmp_path / "unrelated.txt"
+    sibling.write_text("unrelated secret", encoding="utf-8")
+    writer = LibraryService(tmp_path / "app/library.json", default_root=root)
+    writer.register_course("123", "Original course", course)
+    writer.refresh()
+    responses = serve_messages([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_materials", "arguments": {"query": "shared"}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_material_text", "arguments": {"path": str(sibling)}}},
+    ], library_path=writer.manifest_path)
+    material = data(responses[0])["materials"][0]
+    assert material["course"] == "Original course" and material["relative_path"].startswith("@courses/")
+    assert data(responses[1])["error"] == "material_not_found"
+    result = data(call(mcp.load_server_index(library_path=writer.manifest_path), "get_material_text", {"id": material["id"]}))
+    assert result["text"] == "shared associated material"
+    assert result["text_state"] == "available" and result["segments"][0]["source_path"] == material["path"]
 
 
-def test_serve_on_empty_input(tmp_path: Path) -> None:
-    stdout = io.StringIO()
-    serve(root=tmp_path, stdin=io.StringIO(""), stdout=stdout)
-
-    assert stdout.getvalue() == ""
-
-
-# ─── 索引加载 / 命令行解析 ──────────────────────────────────
-
-def test_load_server_index_prefers_index_path(tmp_path: Path, index: CourseIndex) -> None:
-    index_file = tmp_path / "index.json"
-    save_index(index, index_file)
-
-    loaded = load_server_index(index_path=index_file, root=tmp_path)
-
-    assert loaded.course_names() == ["COMP1511", "PHYS1231"]
+def test_mcp_refresh_publishes_a_version_visible_to_the_desktop_reader(tmp_path: Path) -> None:
+    root = tmp_path / "materials"
+    root.mkdir()
+    desktop = LibraryService(tmp_path / "app/library.json", default_root=root)
+    old = desktop.refresh()
+    (root / "New.txt").write_text("new download", encoding="utf-8")
+    response = serve_messages([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "index_status", "arguments": {"refresh": True}}},
+    ], library_path=desktop.manifest_path)[0]
+    assert data(response)["refreshed"] and data(response)["materials"] == 1
+    assert desktop.get_index().revision != old.revision
+    assert desktop.material_rows()[0]["text"] == "new download"
 
 
-def test_load_server_index_builds_from_root(tmp_path: Path) -> None:
-    (tmp_path / "ARTS1630").mkdir()
-    (tmp_path / "ARTS1630" / "Week1.txt").write_text("kana", encoding="utf-8")
-
-    loaded = load_server_index(root=tmp_path)
-
-    assert loaded.course_names() == ["ARTS1630"]
-
-
-def test_empty_index_has_no_courses() -> None:
-    idx = empty_index("/some/root")
-
-    assert idx.courses == {}
-    assert idx.root == "/some/root"
-    assert idx.generated_at
+def test_index_status_explains_an_unpublished_manifest_change(tmp_path: Path) -> None:
+    root, associated = tmp_path / "materials", tmp_path / "associated"
+    root.mkdir()
+    associated.mkdir()
+    writer = LibraryService(tmp_path / "app/library.json", default_root=root)
+    writer.refresh()
+    writer.register_course("123", "Associated course", associated)
+    response = serve_messages([
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "index_status"}},
+    ], library_path=writer.manifest_path)[0]
+    assert data(response)["needs_refresh"] and not data(response)["refreshed"]
 
 
-def test_parse_argv() -> None:
-    assert _parse_argv([]) == (None, None)
-    assert _parse_argv(["--root", "downloads"]) == (None, "downloads")
-    assert _parse_argv(["--index", "a.json", "--root", "b"]) == ("a.json", "b")
-    assert _parse_argv(["--root"]) == (None, None)
-    assert _parse_argv(["--unknown", "x", "--root", "b"]) == (None, "b")
+def test_invalid_library_does_not_fall_back_to_scanning_the_working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*_args: object) -> object:
+        raise AssertionError("Invalid library must not authorize cwd")
+    monkeypatch.setattr(mcp, "_scan", forbidden)
+    response = serve_messages([
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "index_status", "arguments": {"refresh": True}}},
+    ], library_path=tmp_path / "missing-library.json")
+    assert "result" in response[0]
+    assert response[1]["result"]["isError"] and data(response[1])["error"] == "library_unavailable"
 
 
-# ─── 跨模块一致性 ───────────────────────────────────────────
-
-def test_no_local_plan_implementation() -> None:
-    """
-    MCP 不得自带一套排序 / 排期实现
-
-    历史上这里有过 _KIND_ORDER / _revision_sort_key / _split_evenly 的副本，
-    与笔记本各自演化后，同一门课经 revision_plan 和经 build_revision_notebook
-    会得到两份对不上的计划。现在统一由 study/planner.py 提供，副本必须不存在。
-    """
-    for name in ("_KIND_ORDER", "_revision_sort_key", "_split_evenly"):
-        assert not hasattr(mcp_server, name), f"{name} 又出现了副本，应改用 study.planner"
-
-    # 用的必须就是 planner 里那一份（同一对象，不是等值的拷贝）
-    assert mcp_server.revision_sort_key is planner.revision_sort_key
-    assert mcp_server.build_plan is planner.build_plan
-
-
-def test_notebook_and_mcp_share_one_planner() -> None:
-    """笔记本与 MCP 必须引用同一个排期实现"""
-    assert notebook.build_plan is planner.build_plan
-    assert notebook.DayPlan is planner.DayPlan
-
-
-def test_kind_order_covers_every_kind_index_can_emit() -> None:
-    """index.detect_kind() 产出的每一种类型都要在排序表里有位置"""
-    from moodle_scraper.study.index import _KIND_KEYWORDS
-
-    kinds = {kind for kind, _ in _KIND_KEYWORDS} | {"other"}
-
-    assert kinds <= set(planner.KIND_ORDER)
-
-
-def test_mcp_and_notebook_plans_agree(index: CourseIndex) -> None:
-    """
-    同一门课、同样天数：MCP 文本里的材料顺序必须与笔记本的计划一致
-
-    这是上面那些结构性断言的行为级兜底——就算有人绕过 planner，
-    只要两边结果对不上，这条就会红。
-    """
-    text = _text(_call(index, "revision_plan", {"course": "COMP1511", "days": 3}))
-    plans = planner.build_plan(index, course="COMP1511", days=3)
-
-    expected = [m.rel_path for plan in plans for m in plan.materials]
-    positions = [text.index(rel) for rel in expected]
-
-    assert positions == sorted(positions), "MCP 输出顺序与 planner 计划不一致"
-
-
-def test_tools_list_matches_handler_table() -> None:
-    """TOOLS 里公布的工具和实际注册的处理函数必须一一对应"""
-    assert {t["name"] for t in TOOLS} == set(mcp_server._TOOL_HANDLERS)
+def test_extraction_budget_still_allows_reading_available_continuations(index: CourseIndex, monkeypatch: pytest.MonkeyPatch) -> None:
+    def limited(_path: Path, offset: int = 0, length: int = 6000) -> dict:
+        return {"text": "abcdefgh"[offset:offset + length], "truncated": True, "next_offset": offset + length,
+                "text_state": "available", "segments": [], "total_chars": 8, "extraction_limited": True, "reason": "text_limit"}
+    monkeypatch.setattr(mcp, "read_material_text", limited)
+    first = data(call(index, "get_material_text", {"path": "Week1_Lecture.txt", "length": 4}))
+    assert first["next_offset"] == 4 and not first["read_limit_reached"]
