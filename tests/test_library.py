@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from moodle_scraper import library as module
 from moodle_scraper.library import LibraryError, LibraryService, material_metadata, safe_material_path
+from moodle_scraper.study.index import CourseIndex
 
 
 @pytest.fixture()
@@ -195,13 +197,61 @@ def test_saved_index_cannot_authorize_a_new_directory(library: LibraryService, t
     assert LibraryService(library.manifest_path).material_rows() == []
 
 
-def test_missing_declared_directory_does_not_erase_valid_data(library: LibraryService, tmp_path: Path) -> None:
-    previous = library.refresh()
+def test_missing_declared_directory_does_not_block_other_sources(library: LibraryService, tmp_path: Path) -> None:
+    first = library.refresh()
     library.register_course("missing", "Missing course", tmp_path / "missing")
-    with pytest.raises(LibraryError, match="unavailable"):
+    refreshed = library.refresh()
+    assert refreshed.revision != first.revision
+    assert refreshed.all_materials() == first.all_materials()
+
+
+def test_missing_course_keeps_metadata_and_can_resume_indexing(library: LibraryService, tmp_path: Path) -> None:
+    associated = tmp_path / "old-course"
+    associated.mkdir()
+    material = associated / "Old lecture.txt"
+    material.write_text("Old preview", encoding="utf-8")
+    library.register_course("old", "Old course", associated)
+    previous = library.refresh()
+    moved = associated.rename(tmp_path / "moved")
+    (Path(previous.root) / "COMP1511/New Lecture.txt").write_text("New content", encoding="utf-8")
+    refreshed = library.refresh()
+    assert refreshed.revision != previous.revision
+    reader = LibraryService(library.manifest_path)
+    rows = {item["name"]: item for item in reader.material_rows()}
+    assert rows["New Lecture"]["text"] == "New content"
+    old = rows["Old lecture"]
+    assert old["course"] == "Old course" and not old["available"] and old["index_stale"] and old["text"] == ""
+
+    (moved / material.name).write_text("Updated lecture after restoring the folder", encoding="utf-8")
+    moved.rename(associated)
+    restored = library.refresh()
+    assert restored.revision != refreshed.revision
+    row = next(item for item in reader.material_rows() if item["course"] == "Old course")
+    assert row["id"] == old["id"] and row["available"] and not row["index_stale"]
+    assert row["text"] == "Updated lecture after restoring the folder"
+
+
+def test_permission_denied_course_retains_previous_generation(
+    library: LibraryService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    course = tmp_path / "restricted"
+    course.mkdir()
+    (course / "Lecture.txt").write_text("previously accessible", encoding="utf-8")
+    library.register_course("old", "Old course", course)
+    previous = library.refresh()
+    original = library.index_path.read_bytes()
+    scandir = module.os.scandir
+
+    def guarded_scandir(path: Path) -> object:
+        if path == course:
+            raise PermissionError("synthetic denied course")
+        return scandir(path)
+
+    monkeypatch.setattr(module.os, "scandir", guarded_scandir)
+    with pytest.raises(PermissionError, match="denied course"):
         library.refresh()
+    assert library.index_path.read_bytes() == original
     assert library.get_index().revision == previous.revision
-    assert library.status()["materials"] == 1 and library.status()["needs_refresh"]
 
 
 def test_unused_default_root_need_not_exist_to_index_an_associated_course(tmp_path: Path) -> None:
@@ -257,6 +307,33 @@ def test_metadata_uses_current_file_stat_and_explicit_preview_state(library: Lib
     assert first["id"] == current["id"]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_retargeted_preview_is_stale_even_with_same_size_and_time(
+    library: LibraryService, monkeypatch: pytest.MonkeyPatch, legacy: bool,
+) -> None:
+    root = Path(library.get_index().root)
+    source = root / "COMP1511/Week1_Lecture.txt"
+    destination = source.with_name("Week2_Lecture.txt")
+    original_stat = source.stat()
+    destination.write_bytes(b"n" * original_stat.st_size)
+    os.utime(destination, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    index = library.refresh()
+    item = next(item for item in index.all_materials() if item.path == str(source))
+    if legacy:
+        index = CourseIndex(index.root, index.generated_at, index.courses)
+
+    resolve = Path.resolve
+
+    def resolve_with_link(path: Path, strict: bool = False) -> Path:
+        # Simulate a retargeted file without requiring Windows symlink privileges.
+        return destination if path == source else resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_with_link)
+    metadata = material_metadata(index, item)
+    assert metadata["available"] and metadata["path"] == str(destination)
+    assert metadata["index_stale"] and metadata["indexed_text_chars"] == 0
+
+
 def test_invalid_manifest_fails_closed_without_replacing_it(library: LibraryService) -> None:
     library.manifest_path.write_text('{"version":1,"root":"relative","revision":"x","courses":{}}', encoding="utf-8")
     with pytest.raises(LibraryError):
@@ -293,6 +370,13 @@ def test_schema_corrupt_snapshot_never_replaces_valid_cache(library: LibraryServ
     current = library.get_index()
     assert current.revision == previous.revision and len(current.all_materials()) == 1
     assert library.status()["error"] == "index_unreadable" and library.status()["needs_refresh"]
+
+    reader = LibraryService(library.manifest_path)
+    assert reader.get_index().all_materials() == []
+    repaired = reader.refresh()
+    assert repaired.revision not in {previous.revision, envelope["revision"]}
+    assert repaired.all_materials() == previous.all_materials()
+    assert library.status()["revision"] == repaired.revision and not library.status()["needs_refresh"]
 
 
 def test_refresh_reuses_published_previews_and_only_extracts_changed_files(

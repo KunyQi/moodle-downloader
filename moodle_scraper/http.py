@@ -194,9 +194,20 @@ class RequestsHttpClient:
             seen.add(current)
             next_url: str | None = None
             with self._session.get(current, stream=True, allow_redirects=True, timeout=timeout) as response:
-                if response.status_code in (401, 403) or is_login_page(response.url, ""):
+                if response.status_code == 401 or is_login_page(response.url, ""):
                     raise HttpSessionExpired("auth.session_expired")
-                response.raise_for_status()
+                try:
+                    response.raise_for_status()
+                except requests.HTTPError as error:
+                    if response.status_code == 403:
+                        body = bytearray()
+                        for chunk in response.iter_content(chunk_size=8192):
+                            body.extend(chunk[:_MAX_HTML_BYTES - len(body)])
+                            if len(body) >= _MAX_HTML_BYTES:
+                                break
+                        if is_login_page(response.url, body.decode("utf-8-sig", errors="replace")):
+                            raise HttpSessionExpired("auth.session_expired") from error
+                    raise
                 mime = _header(response, "Content-Type").split(";", 1)[0].strip().lower()
                 html_header = mime in ("text/html", "application/xhtml+xml")
                 resource_page = "/mod/resource/" in urlsplit(response.url).path and not mime

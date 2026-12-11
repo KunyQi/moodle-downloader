@@ -9,6 +9,7 @@ import argparse
 import copy
 from collections import Counter
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timezone
 import io
 import json
@@ -201,16 +202,25 @@ def _tool_search_materials(arguments: dict[str, Any], index: CourseIndex) -> dic
             return _tool_error("unknown_course", "Course name is unknown or ambiguous; use list_courses.")
     offset = _int_arg(arguments, "offset", default=0, minimum=0, maximum=MAX_TEXT_OFFSET)
     limit = _int_arg(arguments, "limit", default=DEFAULT_SEARCH_LIMIT, minimum=1, maximum=MAX_SEARCH_LIMIT)
-    safe = _materials(index)
     scoped = CourseIndex(index.root, index.generated_at, {})
-    for item in safe:
+    preview_metadata: dict[str, dict[str, Any]] = {}
+    query_lower = query.lower()
+    for item in _materials(index):
+        if query_lower in item.text.lower():
+            metadata = _metadata(index, item)
+            preview_metadata[item.path] = metadata
+            if metadata["index_stale"]:
+                item = replace(item, text="")
         scoped.courses.setdefault(item.course, []).append(item)
     matches = scoped.search(query, course=course or None, limit=0)
-    page = [_metadata(index, item) for item in matches[offset:offset + limit]]
-    for metadata, item in zip(page, matches[offset:offset + limit]):
-        position = item.text.casefold().find(query.casefold())
+    page = []
+    for item in matches[offset:offset + limit]:
+        metadata = preview_metadata.get(item.path) or _metadata(index, item)
+        preview = "" if metadata["index_stale"] else item.text
+        position = preview.casefold().find(query.casefold())
         start = max(0, position - 80)
-        metadata["snippet"] = item.text[start:start + 240] if position >= 0 else ""
+        metadata["snippet"] = preview[start:start + 240] if position >= 0 else ""
+        page.append(metadata)
     data = {"query": query, "course": course or None, "materials": page, "total": len(matches),
             "offset": offset, "limit": limit, "next_offset": offset + len(page) if offset + len(page) < len(matches) else None,
             "generated_at": index.generated_at, "search_scope": "names_and_indexed_text_previews"}

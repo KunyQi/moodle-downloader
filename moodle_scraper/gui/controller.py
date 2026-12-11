@@ -542,6 +542,8 @@ class DesktopController(QObject):
             self.tasksChanged.emit()
             for row in self._resource_rows:
                 if row["url"] == event.resource_url and row["courseId"] == event.course_id:
+                    if event.path:
+                        row["path"] = event.path
                     row["state"] = "existing" if event.params.get("skipped") else event.state
                     row["error"] = event.error if event.state == "failed" else ""
                     row.update(attempt=detail["attempt"], maxAttempts=detail["maxAttempts"], errorDetail=detail["errorDetail"])
@@ -591,6 +593,8 @@ class DesktopController(QObject):
         if page not in {"home", "settings"} and not self._require_connection():
             return
         self._page, self._welcome = page, page == "home"
+        if page == "library":
+            self._reload_library()
         self.stateChanged.emit()
 
     @Slot(str)
@@ -601,7 +605,7 @@ class DesktopController(QObject):
         self._searches[scope] = query
         self.stateChanged.emit()
         if scope == "library":
-            self.libraryChanged.emit()
+            self._reload_library()
         else:
             self.coursesChanged.emit()
 

@@ -589,7 +589,7 @@ def test_startup_folder_choice_is_per_run_and_does_not_start_the_session(tmp_pat
             assert app.config.save_dir == str(chosen.resolve())
             assert not app.session_started and not observed and not chosen.exists()
             assert initial.save_dir == str(tmp_path / "initial")
-            assert app.query_one("#command", Input).has_focus
+            await _until(lambda: app.query_one("#command", Input).has_focus)
             await pilot.press("enter")
             await _until(lambda: app.session_started and not app.busy)
             assert observed == [str(chosen.resolve())]
@@ -622,7 +622,7 @@ def test_startup_folder_validation_and_escape_never_start_login(tmp_path: Path, 
             await pilot.pause()
             assert not isinstance(app.screen, DownloadFolderScreen)
             assert not app.session_started and app.config.save_dir == initial.save_dir
-            assert app.query_one("#command", Input).has_focus
+            await _until(lambda: app.query_one("#command", Input).has_focus)
 
     asyncio.run(scenario())
 

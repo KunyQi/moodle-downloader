@@ -1,7 +1,7 @@
 """Qt-free 的课程、扫描、下载应用服务。"""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 import json
@@ -18,7 +18,8 @@ from .downloader import Downloader, resource_extension, resource_paths
 from .download_validation import is_valid_download
 from .events import TaskEvent
 from .http import HttpClient, HttpDownloadTarget, HttpResponse, HttpSessionExpired
-from .library import LibraryService
+from .i18n import t
+from .library import LibraryService, _atomic_json, _file_lock, _read_json
 from .scanner import CourseInfo, Resource, Scanner
 from .utils import is_login_page, is_moodle_dashboard, sanitize_filename
 
@@ -45,6 +46,43 @@ class CourseScan:
     resources: list[ScannedResource]
     error: str = ""
     warnings: list[TaskEvent] = field(default_factory=list)
+
+
+def _resource_assignments_path(directory: str) -> Path:
+    # Keep the same assignments when the desktop and CLI share a folder.
+    return Path(directory).resolve() / ".downloader" / "resource-paths.json"
+
+
+def _read_resource_assignments(path: Path) -> dict[str, str]:
+    try:
+        assignments = _read_json(path)
+        if (any(not isinstance(url, str) or not name or name != name.strip(" .")
+                or any(character in name for character in '\\/:*?"<>|\x00') for name, url in assignments.items())
+                or len({name.casefold() for name in assignments}) != len(assignments)):
+            raise ValueError
+    except FileNotFoundError:
+        return {}
+    except ValueError as error:
+        raise ValueError(t("downloader.path_assignments_invalid", path=path)) from error
+    return assignments
+
+
+def _reserve_resource_paths(
+    directory: str,
+    resources: Sequence[Resource],
+    selected: set[str],
+    preferred: Mapping[str, str],
+    check_cancelled: Callable[[], None],
+) -> dict[str, str]:
+    path = _resource_assignments_path(directory)
+    with _file_lock(path.with_suffix(".lock")):
+        check_cancelled()
+        owners = _read_resource_assignments(path)
+        paths = resource_paths(resources, directory, name_owners=owners, preferred_names=preferred)
+        updated = {**owners, **{Path(paths[url]).name: url for url in selected}}
+        if updated != owners:
+            _atomic_json(path, updated)
+        return paths
 
 
 @dataclass
@@ -86,7 +124,7 @@ class CancellableHttpClient:
             self.auth_error = error
             raise
         self._check_cancelled()
-        if is_login_page(response.url, response.text) or response.status_code in (401, 403):
+        if response.status_code == 401 or is_login_page(response.url, response.text):
             self.auth_error = AuthError(key="auth.session_expired")
             raise self.auth_error
         if response.status_code >= 400:
@@ -387,7 +425,8 @@ class ApplicationService:
         extensions = {item.lower() if item.startswith(".") else f".{item.lower()}" for item in config.file_extensions}
         format_matches = not extensions or resource_extension(resource) in extensions
         keywords = [item.strip().casefold() for item in config.file_keywords if item.strip()]
-        return format_matches and (not keywords or any(item in resource.name.casefold() for item in keywords))
+        names = (resource.name.casefold(), resource.filename.casefold())
+        return format_matches and (not keywords or any(keyword in name for keyword in keywords for name in names))
 
     def _record_error(self, snapshot: TaskSnapshot, error: Exception) -> None:
         if isinstance(error, AuthError) and error.key:
@@ -406,6 +445,7 @@ class ApplicationService:
             config = deepcopy(self.config)
             directories = {course.id: self._directory_for(course, config) for course in courses}
         scans: list[CourseScan] = []
+        planned_owners: dict[Path, dict[str, str]] = {}
         run_id = uuid4().hex
         pending = [TaskSnapshot(uuid4().hex, course.id, course.name, directories[course.id], "queued", category="scan", run_id=run_id) for course in courses]
         for snapshot in pending:
@@ -453,7 +493,13 @@ class ApplicationService:
                     if resource.url not in seen and self._matches(resource, config):
                         seen.add(resource.url)
                         resources.append(resource)
-                paths = resource_paths(resources, snapshot.directory)
+                assignment_path = _resource_assignments_path(snapshot.directory)
+                saved = _read_resource_assignments(assignment_path) if resources else {}
+                planned = planned_owners.setdefault(assignment_path, {})
+                saved_names = {name.casefold() for name in saved}
+                owners = {name: url for name, url in planned.items() if name.casefold() not in saved_names}
+                owners.update(saved)
+                paths = resource_paths(resources, snapshot.directory, name_owners=owners)
                 scanned = []
                 scan_progress(TaskEvent(
                     kind="scan_progress", state="local_files", total=len(resources),
@@ -461,12 +507,28 @@ class ApplicationService:
                 ))
                 for completed, item in enumerate(resources, 1):
                     check_cancelled()
-                    exists = is_valid_download(paths[item.url])
+                    path = paths[item.url]
+                    exists = is_valid_download(path)
+                    if exists and saved.get(Path(path).name) != item.url:
+                        # Adopt a valid file from before assignments were recorded.
+                        preferred = {url: Path(target).name for url, target in paths.items()}
+                        try:
+                            resolved = _reserve_resource_paths(
+                                snapshot.directory, resources, {item.url}, preferred, check_cancelled,
+                            )[item.url]
+                        except PermissionError:
+                            # Read-only folders can still report existing files.
+                            pass
+                        else:
+                            if resolved != path:
+                                path = resolved
+                                exists = is_valid_download(path)
                     check_cancelled()
-                    scanned.append(ScannedResource(item, paths[item.url], exists, selected=not exists))
+                    planned[Path(path).name] = item.url
+                    scanned.append(ScannedResource(item, path, exists, selected=not exists))
                     scan_progress(TaskEvent(
                         kind="scan_progress", state="local_files", completed=completed, total=len(resources),
-                        resource_url=item.url, name=item.name, path=paths[item.url],
+                        resource_url=item.url, name=item.name, path=path,
                         params={"indeterminate": False},
                     ))
                 scans.append(CourseScan(course, snapshot.directory, scanned, warnings=warnings))
@@ -538,7 +600,12 @@ class ApplicationService:
                 self._publish(snapshot)
                 selected = selections.get(scan.course.id, set())
                 resources = [item.resource for item in scan.resources if item.resource.url in selected]
-                paths = {item.resource.url: item.path for item in scan.resources}
+                paths = _reserve_resource_paths(
+                    scan.save_dir, [item.resource for item in scan.resources],
+                    {item.url for item in resources},
+                    {item.resource.url: Path(item.path).name for item in scan.resources},
+                    check_cancelled,
+                )
                 client = CancellableHttpClient(self.client, check_cancelled)
                 result = Downloader(
                     client, save_dir=scan.save_dir, max_workers=config.max_workers,

@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -102,6 +103,27 @@ def test_search_matches_indexed_text_and_returns_complete_metadata(index: Course
     assert item["ext"] == ".txt" and item["size"] > 0 and item["modified"] > 0 and item["modified_at"]
     assert item["id"].startswith("mat_") and item["path"] == str(Path(index.root) / "COMP1511/Lab_03.txt")
     assert item["relative_path"] == "COMP1511/Lab_03.txt" and "tunnelling" in item["snippet"]
+
+
+@pytest.mark.parametrize("change", ["deleted", "edited", "replaced"])
+def test_search_ignores_stale_preview_but_keeps_name_matches(index: CourseIndex, change: str) -> None:
+    target = Path(index.root) / "COMP1511/Lab_03.txt"
+    if change == "deleted":
+        target.unlink()
+    elif change == "edited":
+        target.write_text("changed text", encoding="utf-8")
+    else:
+        original = target.stat()
+        replacement = target.with_suffix(".part")
+        replacement.write_bytes(b"x" * original.st_size)
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        replacement.replace(target)
+
+    by_text = data(call(index, "search_materials", {"query": "tunnelling"}))
+    assert by_text["total"] == 0 and by_text["materials"] == []
+    by_name = data(call(index, "search_materials", {"query": "Lab_03"}))["materials"][0]
+    assert by_name["index_stale"] and by_name["snippet"] == "" and by_name["indexed_text_chars"] == 0
+    assert by_name["available"] is (change != "deleted")
 
 
 def test_search_pages_and_course_filter_are_stable(index: CourseIndex) -> None:

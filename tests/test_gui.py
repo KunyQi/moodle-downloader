@@ -1311,6 +1311,29 @@ def test_existing_materials_are_indexed_after_connection_without_manual_refresh(
     assert not controller.libraryStatus["needs_refresh"]
 
 
+def test_library_search_refreshes_preview_availability_without_reindexing(
+    qt_app: QApplication,
+    gui: tuple[DesktopController, LanguageController, GuiStore, FakeMoodle],
+) -> None:
+    controller, _language, store, _client = gui
+    course = Path(store.config.save_dir) / "Existing course"
+    course.mkdir(parents=True)
+    lecture = course / "Lecture.md"
+    lecture.write_text("Original lecture content", encoding="utf-8")
+    _connect(qt_app, controller)
+    controller.setPage("library")
+    revision = controller.library.status()["revision"]
+    controller.setSearch("Original")
+    assert controller.materials[0]["text"] == "Original lecture content"
+
+    lecture.write_text("Amended notes for the session", encoding="utf-8")
+    controller.setSearch("Original lecture")
+    assert not controller.materials
+    controller.setSearch("Lecture")
+    assert controller.materials[0]["index_stale"] and controller.materials[0]["text"] == ""
+    assert controller.library.status()["revision"] == revision
+
+
 @pytest.mark.parametrize(("width", "height"), [(960, 660), (1180, 780)])
 def test_course_focus_contains_the_primary_action_and_keeps_secondary_controls_quiet(
     qt_app: QApplication, tmp_path: Path, width: int, height: int,
@@ -1852,6 +1875,8 @@ def test_material_filter_empty_state_count_and_recovery_match_the_displayed_resu
             assert _visual_item(window.contentItem(), name).property("currentIndex") == 0
         assert not empty.isVisible()
 
+        # Persist the demo path and language before checking navigation writes.
+        controller.flush()
         # Folder management must not silently change future download destinations.
         previous = store.config.save_dir
         before = store.config_path.read_bytes()
@@ -1907,6 +1932,8 @@ def test_settings_draft_is_visible_reversible_and_preserved_until_save_succeeds(
             qt_app.processEvents()
             assert field.property("text") == draft and extensions.property("text") == ".md"
             assert save.isEnabled() and hint.isVisible()
+        # Language changes persist independently of the settings draft.
+        controller.flush()
         _click_item(qt_app, window, revert)
         assert not save.isEnabled() and not hint.isVisible()
         assert field.property("text") == store.config.save_dir

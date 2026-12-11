@@ -77,6 +77,7 @@ def download_server() -> Iterator[str]:
         def do_GET(self) -> None:
             status, content_type, body = {
                 "/login.pdf": (200, "text/html", b'<html><form id="login"></form></html>'),
+                "/unauthorized.pdf": (401, "text/plain", b"Authentication required"),
                 "/forbidden.pdf": (403, "text/plain", b"Forbidden"),
                 "/missing.pdf": (404, "text/plain", b"Not found"),
                 "/ok.pdf": (200, "application/pdf", b"%PDF-1.4 ok"),
@@ -104,11 +105,13 @@ class TestRequestsHttpClientStream:
         data = b"".join(RequestsHttpClient().get_stream(f"{download_server}/ok.pdf"))
         assert data == b"%PDF-1.4 ok"
 
-    def test_raises_on_http_error(self, download_server: str) -> None:
-        with pytest.raises(requests.HTTPError):
-            list(RequestsHttpClient().get_stream(f"{download_server}/missing.pdf"))
+    @pytest.mark.parametrize(("filename", "status"), [("forbidden.pdf", 403), ("missing.pdf", 404)])
+    def test_raises_on_http_error(self, download_server: str, filename: str, status: int) -> None:
+        with pytest.raises(requests.HTTPError) as failure:
+            list(RequestsHttpClient().get_stream(f"{download_server}/{filename}"))
+        assert failure.value.response.status_code == status
 
-    @pytest.mark.parametrize("filename", ["forbidden.pdf", "login.pdf"])
+    @pytest.mark.parametrize("filename", ["unauthorized.pdf", "login.pdf"])
     def test_raises_on_auth_error(self, download_server: str, filename: str) -> None:
         with pytest.raises(HttpSessionExpired, match="auth.session_expired"):
             list(RequestsHttpClient().get_stream(f"{download_server}/{filename}"))

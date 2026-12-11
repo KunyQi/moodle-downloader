@@ -16,6 +16,7 @@ import json
 import math
 import os
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 import tempfile
 from threading import RLock
 import time
@@ -99,13 +100,15 @@ def _source_for(index: CourseIndex, candidate: Path) -> tuple[LibrarySource, Pat
     return None
 
 
+def _indexed_path(index: CourseIndex, material: Material) -> Path:
+    path = Path(material.path).expanduser()
+    return path if path.is_absolute() else _canonical(index.root) / path
+
+
 def safe_material_path(index: CourseIndex, material: Material) -> Path | None:
     """Only declared document files can be resolved, even from a saved index."""
     try:
-        candidate = Path(material.path).expanduser()
-        if not candidate.is_absolute():
-            candidate = _canonical(index.root) / candidate
-        found = _source_for(index, candidate)
+        found = _source_for(index, _indexed_path(index, material))
         if found is None or found[1].suffix.lower() not in DOCUMENT_EXTENSIONS:
             return None
         return found[1]
@@ -142,15 +145,19 @@ def stable_material_id(index: CourseIndex, material: Material) -> str:
     return "mat_" + hashlib.sha256(relative.encode("utf-8")).hexdigest()[:24]
 
 
+def _file_fingerprint(stat: os.stat_result) -> list[int]:
+    return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino]
+
+
 def material_metadata(index: CourseIndex, material: Material) -> dict[str, Any]:
     path = safe_material_path(index, material)
     if path is None:
         raise LibraryError("outside_library", "Material is outside the declared library directories")
     try:
         stat = path.stat()
-        available = path.is_file()
     except OSError:
-        stat, available = None, False
+        stat = None
+    available = stat is not None and S_ISREG(stat.st_mode)
     modified = stat.st_mtime if stat else material.modified
     if not isinstance(modified, (int, float)) or not math.isfinite(modified):
         modified = None
@@ -158,14 +165,21 @@ def material_metadata(index: CourseIndex, material: Material) -> dict[str, Any]:
         modified_at = datetime.fromtimestamp(modified, timezone.utc).isoformat() if modified is not None else None
     except (ValueError, OverflowError, OSError):
         modified_at = None
-    state = index.text_states.get(str(path), {}) if isinstance(index, LibraryIndex) else {}
+    indexed_path = _indexed_path(index, material)
+    state = index.text_states.get(str(indexed_path), {}) if isinstance(index, LibraryIndex) else {}
+    fingerprint = state.get("fingerprint")
+    stale = not available or path != indexed_path
+    if not stale and stat is not None:
+        if isinstance(fingerprint, list):
+            stale = _file_fingerprint(stat) != fingerprint
+        else:
+            stale = stat.st_size != material.size or stat.st_mtime != material.modified
     return {"id": stable_material_id(index, material), "name": material.name, "course": material.course,
             "path": str(path), "relative_path": relative_material_path(index, material),
             "course_relative_path": material.rel_path, "ext": path.suffix.lower(), "kind": material.kind,
             "size": stat.st_size if stat else max(0, material.size), "modified": modified, "modified_at": modified_at,
             "week": material.week, "week_inferred": True, "available": available,
-            "index_stale": stat is None or stat.st_size != material.size or abs(stat.st_mtime - material.modified) > 0.001,
-            "indexed_text_chars": min(len(material.text), PREVIEW_CHARS),
+            "index_stale": stale, "indexed_text_chars": 0 if stale else min(len(material.text), PREVIEW_CHARS),
             "text_state": state.get("text_state", "available" if material.text else "unavailable"),
             "text_reason": state.get("reason", "")}
 
@@ -241,7 +255,7 @@ class LibraryService:
         self._lock_path = self.manifest_path.with_name("." + self.manifest_path.name + ".lock")
         self._cache: LibraryIndex | None = None
         self._cache_guard = RLock()
-        self._index_stamp: tuple[int, int, int] | None = None
+        self._index_stamp: tuple[int, int, int, int] | None = None
         self._last_error = ""
         if not self.manifest_path.exists():
             if default_root is None:
@@ -327,12 +341,15 @@ class LibraryService:
         with self._cache_guard:
             return self._get_index()
 
+    def _index_file_stamp(self) -> tuple[int, int, int, int]:
+        stat = self.index_path.stat()
+        return stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
     def _get_index(self) -> LibraryIndex:
         manifest = self._load_manifest()
         self._manifest = manifest
         try:
-            stat = self.index_path.stat()
-            stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            stamp = self._index_file_stamp()
             if stamp != self._index_stamp:
                 envelope = _read_json(self.index_path)
                 if envelope.get("version") != LIBRARY_VERSION or not isinstance(envelope.get("revision"), str):
@@ -353,7 +370,7 @@ class LibraryService:
         except FileNotFoundError:
             self._index_stamp = None
             self._last_error = "index_missing" if self._cache is not None and self._cache.revision else ""
-        except (OSError, ValueError, TypeError, RuntimeError):
+        except (OSError, ValueError, TypeError, OverflowError, RuntimeError):
             self._last_error = "index_unreadable"
         if self._cache is None:
             self._cache = self._snapshot(manifest)
@@ -388,24 +405,30 @@ class LibraryService:
 
         check = check_cancelled or (lambda: None)
         check()
-        manifest = self._load_manifest()
-        previous = self.get_index()
-        previous_revision = previous.revision
+        with _file_lock(self._lock_path):
+            manifest = self._load_manifest()
+            try:
+                previous_stamp = self._index_file_stamp()
+            except FileNotFoundError:
+                previous_stamp = None
+            previous = self.get_index()
         previous_materials = {item.path: item for item in previous.all_materials()}
         result = self._snapshot(manifest, generated_at=_now(), revision=uuid.uuid4().hex)
         seen: set[Path] = set()
+        missing_courses: set[LibrarySource] = set()
         for source in result.sources:
             check()
             base = Path(source.path)
-            if not base.is_dir():
-                if not source.explicit:
-                    try:
-                        base.stat()
-                    except FileNotFoundError:
-                        had_materials = any(Path(item.path).is_relative_to(base) for item in previous.all_materials())
-                        if not had_materials:
-                            continue  # A first-run downloads root need not be created merely to index an association.
-                raise LibraryError("directory_unavailable", "A declared material directory is unavailable")
+            try:
+                base_stat = base.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                base_stat = None
+            if base_stat is None or not S_ISDIR(base_stat.st_mode):
+                if source.explicit:
+                    missing_courses.add(source)
+                elif base_stat is not None or any(Path(path).is_relative_to(base) for path in previous_materials):
+                    raise LibraryError("directory_unavailable", "A declared material directory is unavailable")
+                continue
             for candidate in self._walk(base, check):
                 found = _source_for(result, candidate)
                 if found is None:
@@ -426,7 +449,7 @@ class LibraryService:
                 except FileNotFoundError:
                     continue
                 check()
-                fingerprint = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino]
+                fingerprint = _file_fingerprint(stat)
                 old_item = previous_materials.get(str(path))
                 old_state = previous.text_states.get(str(path), {})
                 reusable = (old_state.get("text_state") in {"available", "unsupported"}
@@ -443,6 +466,20 @@ class LibraryService:
                                 stat.st_size, stat.st_mtime, detect_kind(path.name), detect_week(path.name), text)
                 result.courses.setdefault(course, []).append(item)
                 result.text_states[str(path)] = {"text_state": text_state, "reason": reason, "fingerprint": fingerprint}
+        if missing_courses:
+            # Keep known entries for detached drives or moved folders while
+            # publishing the documents that were accessible during this scan.
+            for item in previous_materials.values():
+                check()
+                found = _source_for(result, Path(item.path))
+                if found is None:
+                    continue
+                owner, path = found
+                if owner in missing_courses and path not in seen:
+                    result.courses.setdefault(item.course, []).append(item)
+                    state = previous.text_states.get(item.path)
+                    if state is not None:
+                        result.text_states[str(path)] = state
         for items in result.courses.values():
             items.sort(key=lambda item: item.rel_path.casefold())
         check()
@@ -453,10 +490,10 @@ class LibraryService:
             if self._load_manifest()["revision"] != manifest["revision"]:
                 raise LibraryError("library_changed", "Library directories changed during indexing; retry the refresh")
             try:
-                published_revision = _read_json(self.index_path).get("revision")
-            except (OSError, ValueError, TypeError):
-                published_revision = None
-            if published_revision is not None and published_revision != previous_revision:
+                published_stamp = self._index_file_stamp()
+            except FileNotFoundError:
+                published_stamp = None
+            if published_stamp != previous_stamp:
                 raise LibraryError("library_changed", "A newer library index was published during indexing; retry the refresh")
             _atomic_json(self.index_path, envelope)
             with self._cache_guard:
@@ -466,7 +503,11 @@ class LibraryService:
 
     def material_rows(self) -> list[dict[str, Any]]:
         index = self.get_index()
-        return [{**asdict(item), **material_metadata(index, item)} for item in index.all_materials()]
+        rows = []
+        for item in index.all_materials():
+            metadata = material_metadata(index, item)
+            rows.append({**asdict(item), **metadata, "text": "" if metadata["index_stale"] else item.text})
+        return rows
 
     def status(self) -> dict[str, Any]:
         index = self.get_index()

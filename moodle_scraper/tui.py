@@ -363,7 +363,7 @@ class DownloaderApp(App[int]):
             label = self.query_one("#startup-folder-path", Static)
             label.update(Text(self._short_path(path), no_wrap=True, overflow="ellipsis"))
             label.tooltip = path
-        self.query_one("#command", Input).focus()
+        self.set_focus(self.query_one("#command", Input))
 
     def start_session(self) -> None:
         if self.busy:

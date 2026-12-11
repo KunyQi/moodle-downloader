@@ -83,7 +83,7 @@ def test_homepage_attachments_apply_the_same_filters_as_subpages(filters: dict[s
     assert [resource.name for resource in Scanner(client).scan_course("1", **filters)] == expected
 
 
-@pytest.mark.parametrize("status", [400, 404, 429, 503])
+@pytest.mark.parametrize("status", [400, 403, 404, 429, 503])
 @pytest.mark.parametrize("location", ["home", "subpage"])
 def test_http_errors_are_not_silently_treated_as_empty_pages(status: int, location: str) -> None:
     client = FakeHttpClient()
@@ -107,15 +107,18 @@ def test_http_errors_are_not_silently_treated_as_empty_pages(status: int, locati
         assert f"HTTP {status}" in warnings[0].error
 
 
-@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize(("status", "html"), [
+    (401, ""),
+    (403, '<form id="login"><input name="logintoken"></form>'),
+])
 @pytest.mark.parametrize("location", ["home", "subpage"])
-def test_http_auth_failures_raise_and_never_become_scan_warnings(status: int, location: str) -> None:
+def test_http_auth_failures_raise_and_never_become_scan_warnings(status: int, html: str, location: str) -> None:
     client = FakeHttpClient()
     warnings: list[TaskEvent] = []
     failed_url = COURSE if location == "home" else PAGE
     if location == "subpage":
         client.add_response(COURSE, HttpResponse(200, '<a href="/mod/page/view.php?id=2">Examples</a>', COURSE))
-    client.add_response(failed_url, HttpResponse(status, "", failed_url))
+    client.add_response(failed_url, HttpResponse(status, html, failed_url))
     with pytest.raises(HttpSessionExpired):
         Scanner(client).scan_course("1", on_warning=warnings.append)
     assert warnings == []

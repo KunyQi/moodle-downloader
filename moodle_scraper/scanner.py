@@ -353,9 +353,9 @@ class Scanner:
     def _fetch(self, url: str) -> HttpResponse:
         """带超时的 HTTP GET"""
         response = self._client.get(url, timeout=self._request_timeout)
-        if response.status_code in (401, 403):
-            raise HttpSessionExpired("auth.session_expired")
         if response.status_code >= 400:
+            if response.status_code == 401 or is_login_page(response.url, response.text):
+                raise HttpSessionExpired("auth.session_expired")
             raise ScanError(f"HTTP {response.status_code}: {url}")
         return response
 

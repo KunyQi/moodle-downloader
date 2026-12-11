@@ -22,7 +22,7 @@ from moodle_scraper.auth import AuthError, AuthManager
 from moodle_scraper.config import AppConfig
 from moodle_scraper.downloader import Downloader, resource_paths
 from moodle_scraper.events import TaskEvent
-from moodle_scraper.http import FakeHttpClient, HttpResponse
+from moodle_scraper.http import FakeHttpClient, HttpDownloadTarget, HttpResponse
 from moodle_scraper.scanner import CourseInfo, Resource
 
 
@@ -184,17 +184,22 @@ def test_updating_root_rebases_only_automatic_directories_without_moving_files(t
 
 
 def test_gui_filters_apply_format_and_keyword_to_direct_resources(tmp_path: Path) -> None:
-    service, fake, _ = _service(tmp_path)
+    class MetadataClient(FakeHttpClient):
+        def resolve_resource(self, url: str, *, timeout: int = 30) -> HttpDownloadTarget:
+            return HttpDownloadTarget(url, "LECTURE notes.pdf" if url.endswith("id=4") else "")
+
+    service, fake, _ = _service(tmp_path, MetadataClient())
     service.config.file_keywords = ["lecture"]
     service.config.file_extensions = [".pdf"]
     course = _course()
     html = '''<a href="/mod/resource/view.php?id=1">Lecture 1.pdf</a>
     <a href="/mod/resource/view.php?id=2">Lab Manual.pdf</a>
-    <a href="/mod/resource/view.php?id=3">Lecture 2.pptx</a>'''
+    <a href="/mod/resource/view.php?id=3">Lecture 2.pptx</a>
+    <a href="/mod/resource/view.php?id=4">Week 4</a>'''
     fake.add_response(course.url, HttpResponse(200, html, course.url))
     scans = service.scan_courses([course], Event())
     assert not scans[0].error
-    assert [item.resource.name for item in scans[0].resources] == ["Lecture 1.pdf"]
+    assert [item.resource.name for item in scans[0].resources] == ["Lecture 1.pdf", "Week 4"]
     resource = scans[0].resources[0]
     assert resource.resource.url == f"{ROOT}mod/resource/view.php?id=1"
     assert Path(resource.path).name == "Lecture 1.pdf"
@@ -219,14 +224,17 @@ def test_scan_does_not_mark_a_saved_html_page_as_an_existing_document(tmp_path: 
     assert not (target.parent / ".invalid-downloads").exists()
 
 
-def test_scan_failure_preserves_result_and_continues_next_course(tmp_path: Path) -> None:
+@pytest.mark.parametrize("status", [403, 404])
+def test_scan_failure_preserves_result_and_continues_next_course(tmp_path: Path, status: int) -> None:
     service, fake, _ = _service(tmp_path)
     missing = _course("1", "Missing")
     valid = _course("2", "Valid")
+    fake.add_response(missing.url, HttpResponse(status, "Course unavailable", missing.url))
     fake.add_response(valid.url, HttpResponse(200, '<a href="/mod/resource/view.php?id=2">Notes.pdf</a>', valid.url))
     scans = service.scan_courses([missing, valid], Event())
-    assert "404" in scans[0].error
+    assert f"HTTP {status}" in scans[0].error
     assert len(scans[1].resources) == 1
+    assert service.client is fake
     assert _latest_scan_snapshot(service, missing.id).state == "failed"
     assert _latest_scan_snapshot(service, valid.id).state == "ready"
 

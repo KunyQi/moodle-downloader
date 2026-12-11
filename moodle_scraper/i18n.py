@@ -62,6 +62,7 @@ _ZH: dict[str, str] = {
     "downloader.file_cancelled": '文件已取消：{name}',
     "downloader.request_failed": '网络请求失败，请检查连接后重试',
     "downloader.local_error": '无法写入本地文件，请检查目录、权限与可用空间',
+    "downloader.path_assignments_invalid": "无法读取课件的文件名记录：{path}",
     "downloader.protected_document": '文件已加密，无法完成可用性校验',
     "downloader.validation_limit": '文件超出校验资源限制，未作为可用文件保存',
 
@@ -215,6 +216,7 @@ _EN: dict[str, str] = {
     "downloader.file_cancelled": 'File cancelled: {name}',
     "downloader.request_failed": 'The network request failed. Check your connection and retry.',
     "downloader.local_error": 'Cannot write the local file. Check the folder, permissions and free space.',
+    "downloader.path_assignments_invalid": "Cannot read the saved download filenames: {path}",
     "downloader.protected_document": 'The document is encrypted and cannot be validated.',
     "downloader.validation_limit": 'The file exceeds validation resource limits and was not saved as a valid document.',
 

@@ -22,6 +22,118 @@ def course() -> CourseInfo:
     return CourseInfo("1", "Physics", ROOT + "course/view.php?id=1")
 
 
+@pytest.mark.parametrize("first_is_legacy", [False, True])
+def test_download_names_keep_url_ownership_across_scans_and_restarts(
+    tmp_path: Path, first_is_legacy: bool,
+) -> None:
+    fake = FakeHttpClient()
+    current = course()
+    first_url = ROOT + "mod/resource/view.php?id=11"
+    second_url = ROOT + "mod/resource/view.php?id=12"
+    first_pdf, second_pdf = make_pdf_bytes("first"), make_pdf_bytes("second")
+    config = AppConfig(save_dir=str(tmp_path / "materials"), file_keywords=[])
+    service = ApplicationService(config, tmp_path / "first-state", client=fake)
+    directory = Path(service.directory_for(current))
+    if first_is_legacy:
+        directory.mkdir(parents=True)
+        (directory / "Lecture.pdf").write_bytes(first_pdf)
+
+    fake.add_response(current.url, HttpResponse(200, f'<a href="{first_url}">Lecture.pdf</a>', current.url))
+    fake.add_stream(first_url, [first_pdf])
+    first_scan = service.scan_courses([current], Event())[0]
+    first = first_scan.resources[0]
+    assert first.exists is first_is_legacy
+    assert ("STREAM", first_url) not in fake.request_log
+    if not first_is_legacy:
+        assert not directory.exists()
+        result = service.download_courses([first_scan], {current.id: {first_url}}, Event())[0]
+        assert result.state == "completed" and result.new_count == 1
+
+    fake.add_response(current.url, HttpResponse(200, f'<a href="{second_url}">lecture.pdf</a>', current.url))
+    fake.add_stream(second_url, [second_pdf])
+    restored = ApplicationService(config, tmp_path / "second-state", client=fake)
+    second_scan = restored.scan_courses([current], Event())[0]
+    second = second_scan.resources[0]
+    assert not second.exists and second.selected
+    assert Path(first.path).name.casefold() != Path(second.path).name.casefold()
+    result = restored.download_courses([second_scan], {current.id: {second_url}}, Event())[0]
+    assert result.state == "completed" and result.new_count == 1
+    assert Path(first.path).read_bytes() == first_pdf
+    assert Path(second.path).read_bytes() == second_pdf
+
+    fake.add_response(current.url, HttpResponse(
+        200, f'<a href="{second_url}">Lecture.pdf</a><a href="{first_url}">Renamed lecture.pdf</a>', current.url,
+    ))
+    rescanned = restored.scan_courses([current], Event())[0].resources
+    assert {item.resource.url: (item.path, item.exists) for item in rescanned} == {
+        first_url: (first.path, True), second_url: (second.path, True),
+    }
+
+
+def test_stale_preview_cannot_take_name_claimed_by_another_course(tmp_path: Path) -> None:
+    fake = FakeHttpClient()
+    courses = [course(), CourseInfo("2", "Math", ROOT + "course/view.php?id=2")]
+    urls = [ROOT + f"mod/resource/view.php?id={offset}" for offset in (11, 12)]
+    pdfs = [make_pdf_bytes(item.name) for item in courses]
+    shared = tmp_path / "shared"
+    service = ApplicationService(AppConfig(file_keywords=[], save_dir=str(tmp_path)), tmp_path / "state", client=fake)
+    for item, url, pdf in zip(courses, urls, pdfs):
+        service.associate_directory(item.id, str(shared), name=item.name)
+        fake.add_response(item.url, HttpResponse(200, f'<a href="{url}">Lecture.pdf</a>', item.url))
+        fake.add_stream(url, [pdf])
+
+    batch = service.scan_courses(courses, Event())
+    assert batch[0].resources[0].path != batch[1].resources[0].path
+    assert not shared.exists()
+
+    independent_previews = [service.scan_courses([item], Event())[0] for item in courses]
+    assert independent_previews[0].resources[0].path == independent_previews[1].resources[0].path
+    downloads = service.download_courses(independent_previews, {
+        item.id: {url} for item, url in zip(courses, urls)
+    }, Event())
+    assert [(item.new_count, item.skipped) for item in downloads] == [(1, 0), (1, 0)]
+    rescanned = service.scan_courses(courses, Event())
+    assert all(item.resources[0].exists for item in rescanned)
+    assert [Path(item.resources[0].path).read_bytes() for item in rescanned] == pdfs
+
+
+def test_resource_format_change_still_reserves_its_old_filename(tmp_path: Path) -> None:
+    class Client(FakeHttpClient):
+        filenames: dict[str, str]
+
+        def resolve_resource(self, url: str, *, timeout: int = 30) -> HttpDownloadTarget:
+            return HttpDownloadTarget(url, self.filenames[url])
+
+    fake = Client()
+    current = course()
+    url = ROOT + "mod/resource/view.php?id=11"
+    other = ROOT + "mod/resource/view.php?id=12"
+    fake.filenames = {url: "Lecture.pdf", other: "Lecture.pdf"}
+    pdf = make_pdf_bytes("original")
+    fake.add_stream(url, [pdf])
+    fake.add_response(current.url, HttpResponse(200, f'<a href="{url}">Lecture</a>', current.url))
+    config = AppConfig(save_dir=str(tmp_path / "materials"), file_keywords=[], file_extensions=[".pdf", ".txt"])
+    service = ApplicationService(config, tmp_path / "state", client=fake)
+    original = service.scan_courses([current], Event())[0]
+    result = service.download_courses([original], {current.id: {url}}, Event())[0]
+    assert result.new_count == 1
+    old_path = Path(original.resources[0].path)
+
+    fake.filenames[url] = "Lecture.txt"
+    notes = b"Replacement lecture text"
+    fake.add_stream(url, [notes])
+    changed = service.scan_courses([current], Event())[0]
+    new_path = Path(changed.resources[0].path)
+    assert new_path.suffix == ".txt" and not changed.resources[0].exists
+    assert service.download_courses([changed], {current.id: {url}}, Event())[0].new_count == 1
+    assert new_path.read_bytes() == notes
+    assert old_path.read_bytes() == pdf
+
+    fake.add_response(current.url, HttpResponse(200, f'<a href="{other}">Lecture</a>', current.url))
+    resource = service.scan_courses([current], Event())[0].resources[0]
+    assert Path(resource.path) != old_path and not resource.exists
+
+
 def test_first_mapping_save_failure_is_not_cached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     service = ApplicationService(AppConfig(save_dir=str(tmp_path / "materials")), tmp_path / "state")
     original_replace = os.replace

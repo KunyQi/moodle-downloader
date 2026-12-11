@@ -46,9 +46,17 @@ def resource_extension(resource: Resource) -> str:
     return extension if re.fullmatch(r"\.[a-zA-Z0-9]{1,10}", extension) else ".pdf"
 
 
-def resource_paths(resources: Sequence[Resource], save_dir: str | Path) -> dict[str, str]:
+def resource_paths(
+    resources: Sequence[Resource],
+    save_dir: str | Path,
+    *,
+    name_owners: Mapping[str, str] | None = None,
+    preferred_names: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """预览和实际下载共用；同名 URL 使用稳定哈希，避免并行覆盖。"""
     directory = Path(save_dir).expanduser().resolve()
+    name_owners = name_owners or {}
+    preferred_names = preferred_names or {}
     filenames: dict[str, str] = {}
     groups: dict[str, set[str]] = {}
     for resource in resources:
@@ -59,14 +67,22 @@ def resource_paths(resources: Sequence[Resource], save_dir: str | Path) -> dict[
         if name.split(".", 1)[0].rstrip().upper() in _RESERVED_NAMES:
             name = f"_{name}"
         filename = f"{name[:140]}{extension}"
+        preferred = preferred_names.get(resource.url, "")
+        if Path(preferred).suffix.casefold() == extension:
+            filename = preferred
         filenames[resource.url] = filename
         groups.setdefault(filename.casefold(), set()).add(resource.url)
     result: dict[str, str] = {}
     # Reserve natural names before allocating hashes: a generated suffix can
     # itself be another resource's real name. Sorting keeps allocation stable.
-    claimed = set(groups)
+    assigned = {filename.casefold() for filename in name_owners}
+    previous = {(url, Path(filename).suffix.casefold()): filename for filename, url in name_owners.items()}
+    claimed = set(groups) | assigned
     for url, filename in sorted(filenames.items()):
-        if len(groups[filename.casefold()]) > 1:
+        earlier = previous.get((url, Path(filename).suffix.casefold()))
+        if earlier is not None:
+            filename = earlier
+        elif filename.casefold() in assigned or len(groups[filename.casefold()]) > 1:
             suffix = Path(filename).suffix
             stem = filename[:-len(suffix)] if suffix else filename
             digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
@@ -262,7 +278,7 @@ class Downloader:
 
     def _download_one(self, resource: Resource, path: str) -> bool:
         """最多三次完整尝试；结构校验成功后才提交，取消和失效会话立即停止。"""
-        part_path = path + ".part"
+        part_path = Path(path).with_name(f".{uuid4().hex}.part")
         for attempt in range(1, _MAX_ATTEMPTS + 1):
             try:
                 self._check_active()
